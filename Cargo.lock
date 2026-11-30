@@ -5018,7 +5018,8 @@ dependencies = [
 [[package]]
 name = "hopr-network-graph"
 version = "0.13.1"
-source = "git+https://github.com/hoprnet/hopr-impls?branch=feature%2Fcore-1432-incorrect-logging-and-missing-dump-data#4e1850dc3822eef722146808c67512cc632b8019"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c44e43f615146382121293ebfe6f19d47246e0bf82c8a78c4e853d9404cbf940"
 dependencies = [
  "anyhow",
  "bimap",
