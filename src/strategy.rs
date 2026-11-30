@@ -165,25 +165,18 @@ pub struct PixEntryStrategy {
     /// `price_per_byte × quota_per_ssa`, where the quota is
     /// `polys_per_ssa × (shares_per_poly + surplus_shares) × PIX_QUOTA_BYTES_PER_SHARE`.
     ///
-    /// # Deposits are paid by the Safe
+    /// # Where deposits are paid from
     ///
-    /// A deposit goes out through `ChainWriteAccountOperations::withdraw`, and since hopr-types
-    /// 4.0.0 `SafePayloadGenerator::transfer` wraps every transfer in the Safe module's
-    /// `execTransactionFromModule`. The node key signs and pays the gas; the wxHOPR comes out of
-    /// the Safe. (It was the node's own account until then, which is what earlier revisions of this
-    /// documentation said.)
+    /// The `pix-test` pool pays each deposit from the Safe (`ChainWriteAccountOperations::withdraw`,
+    /// run through the Safe module), and `PixEntryPool::min_safe_hopr_reserve` keeps it off the
+    /// channel budget. The Curvy pool pays from a shielded float its funding policy tops up from
+    /// the Safe, and the reactor hides the next top-up's share of the Safe from the
+    /// channel-lifecycle strategy (`SafeReserve`). (Code spans rather than links:
+    /// `min_safe_hopr_reserve` exists only under `pix-test`, while this type is compiled for both
+    /// pools.)
     ///
-    /// That is the account `IncentiveOperations::deploy_safe` sweeps the node's balance into during
-    /// onboarding, so the float is where it already is and there is nothing extra to fund. It is
-    /// also the account the channel-lifecycle strategy stakes channels from, which is the one thing
-    /// to size against: see `PixEntryPool::min_safe_hopr_reserve` for the floor that keeps PIX from
-    /// spending the channel budget. (A code span rather than a link: that field exists only under
-    /// `pix-test`, and this type is compiled for both pools.)
-    ///
-    /// A Safe that runs dry stops depositing and the Exit closes the Session on its deposit
-    /// deadline — with nothing logged as an error at this end.
-    /// `Edgli::describe_current_capacity_allocations` reports the remaining float as its `safe`
-    /// allocation.
+    /// A pool that runs dry stops depositing and the Exit closes the Session on its deposit
+    /// deadline.
     ///
     /// Upstream default: 1 wxHOPR, which prices a default-dimensioned SSA far past any sane
     /// ceiling. Set this against your own dimensions.
@@ -417,11 +410,12 @@ pub struct PixEntryPool {
     /// Where notes are read from. Upstream default: [`PixCurvyNoteSource::Blokli`].
     pub note_source: PixCurvyNoteSource,
 
-    /// Only consulted for [`CurvyShielding::Direct`]: the Safe's permission module delegate-calls
-    /// this MultiSend to bundle the vault approval with the shield in one transaction, so no
-    /// allowance outlives the shield it was granted for. Mirrors upstream's default, the canonical
-    /// deterministic deployment.
+    /// Deprecated upstream and ignored: a direct shield is one wxHOPR call through the shield
+    /// router. Kept so existing configurations still parse.
     pub safe_multisend_address: Address,
+
+    /// Local address the relayer host resolves to (e.g. a HOPR session listener); requires [`PixCurvySubmission::Relayer`] with a domain and no explicit port.
+    pub relayer_via: Option<std::net::SocketAddr>,
 }
 
 #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
@@ -505,6 +499,7 @@ impl Default for PixEntryPool {
             submission: PixCurvySubmission::Operator,
             note_source: PixCurvyNoteSource::Blokli,
             safe_multisend_address: upstream.safe_multisend_address,
+            relayer_via: None,
         }
     }
 }
@@ -540,11 +535,11 @@ impl PixEntryPool {
         }
     }
 
-    /// The upstream form. Every field is carried, since none of them is Exit-side; `blokli_url` is
+    /// The upstream form. Every field is carried, since none of them is Exit-side; `blokli` is
     /// the node's own and `state_dir` the caller's [`PixEntryConfig::state_dir`].
     pub(crate) fn to_upstream(
         &self,
-        blokli_url: &url::Url,
+        blokli: &crate::endpoint::BlokliEndpoint,
         state_dir: Option<&std::path::Path>,
     ) -> hopr_strategy::pix::pools::curvy::PoolConfig {
         let Self {
@@ -559,12 +554,18 @@ impl PixEntryPool {
             submission,
             note_source,
             safe_multisend_address,
+            // Applied to the pool's HTTP client instead, at build time.
+            relayer_via: _,
         } = self.clone();
         let (submission, relayer_url) = submission.to_upstream();
         let (note_source, curvy_indexer_url) = note_source.to_upstream();
         let upstream_default = hopr_strategy::pix::pools::curvy::PoolConfig::default();
         hopr_strategy::pix::pools::curvy::PoolConfig {
-            blokli_url: blokli_url.clone(),
+            blokli_url: blokli.url.clone(),
+            // The embedder holds system DNS behind its tunnel while a deposit is due; port 0 = the URL's port.
+            blokli_dns_override: blokli
+                .dns_override
+                .map(|o| std::net::SocketAddr::new(o.ip, o.port.unwrap_or(0))),
             max_deposit_tracking_time,
             max_funding_time,
             direct_shield_settle_grace,
@@ -856,7 +857,7 @@ pub fn xdai_fee_per_tx(max_fee_per_gas: u128) -> XDaiBalance {
 pub struct BalanceRecommendation {
     /// wxHOPR to stake the missing channels plus top-ups for half the target population.
     pub channel_stakes: HoprBalance,
-    /// wxHOPR the PIX pool shields from the Safe once, on its first deposit; zero without one.
+    /// wxHOPR the PIX pool's first top-up shields from the Safe; zero without one.
     pub pix_float: HoprBalance,
     /// Refill for drained open channels; kept out of [`total_wxhopr`](Self::total_wxhopr), which stays from-scratch.
     pub topup_headroom: HoprBalance,
@@ -1041,6 +1042,21 @@ where
         }
         None => false,
     };
+    compute_costs_given_binding(chain, bound, safe_deployed).await
+}
+
+/// Same as [`compute_costs_to_start`], for callers that already know whether
+/// the key is bound on-chain (for example from a direct Blokli account query).
+#[cfg(any(feature = "blokli", feature = "runtime-tokio"))]
+pub(crate) async fn compute_costs_given_binding<T>(
+    chain: &T,
+    bound: bool,
+    safe_deployed: bool,
+) -> Result<StartupCosts>
+where
+    T: ChainValues + Sync,
+    EdgliError: From<<T as ChainValues>::Error>,
+{
     let fee_to_start = if bound {
         HoprBalance::zero()
     } else {
@@ -1129,6 +1145,8 @@ mod tests {
     use hopr_lib::api::types::primitive::prelude::HoprBalance;
 
     use super::*;
+    #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
+    use crate::endpoint::{BlokliDnsOverride, BlokliEndpoint};
 
     /// Fully set-up node: no fee owed, no startup transactions left.
     fn no_startup_costs() -> StartupCosts {
@@ -2055,7 +2073,8 @@ mod tests {
         assert_eq!(upstream.relayer_url, None);
 
         assert_eq!(
-            PixEntryPool::default().to_upstream(&upstream.blokli_url, None),
+            PixEntryPool::default()
+                .to_upstream(&BlokliEndpoint::new(upstream.blokli_url.clone()), None),
             PoolConfig {
                 submission: CurvySubmission::Operator,
                 ..upstream
@@ -2079,7 +2098,7 @@ mod tests {
             note_source: PixCurvyNoteSource::CurvyIndexer(indexer.clone()),
             ..Default::default()
         }
-        .to_upstream(&blokli, None);
+        .to_upstream(&BlokliEndpoint::new(blokli.clone()), None);
         assert_eq!(upstream.submission, CurvySubmission::Relayer);
         assert_eq!(upstream.relayer_url, Some(relayer));
         assert_eq!(upstream.note_source, CurvyNoteSource::CurvyIndexer);
@@ -2090,7 +2109,7 @@ mod tests {
             note_source: PixCurvyNoteSource::Blokli,
             ..Default::default()
         }
-        .to_upstream(&blokli, None);
+        .to_upstream(&BlokliEndpoint::new(blokli), None);
         assert_eq!(upstream.submission, CurvySubmission::Operator);
         assert_eq!(upstream.relayer_url, None);
         assert_eq!(upstream.note_source, CurvyNoteSource::Blokli);
@@ -2111,7 +2130,10 @@ mod tests {
             submission: PixCurvySubmission::Relayer(relayer.clone()),
             ..Default::default()
         }
-        .to_upstream(&blokli, Some(std::path::Path::new("/var/lib/node")));
+        .to_upstream(
+            &BlokliEndpoint::new(blokli.clone()),
+            Some(std::path::Path::new("/var/lib/node")),
+        );
 
         assert_eq!(upstream.blokli_url, blokli);
         assert_eq!(upstream.max_deposit_tracking_time, Duration::from_secs(300));
@@ -2126,6 +2148,33 @@ mod tests {
             hopr_strategy::pix::pools::curvy::CurvySubmission::Relayer
         );
         assert_eq!(upstream.relayer_url, Some(relayer));
+    }
+
+    /// The node's Blokli DNS override reaches the pool's own Blokli clients (CORE-1450).
+    #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
+    #[test]
+    fn pix_entry_pool_carries_the_blokli_dns_override() {
+        let blokli: url::Url = "https://blokli.example/".parse().unwrap();
+        let ip = std::net::IpAddr::from([10, 1, 2, 1]);
+
+        let pinned_port = BlokliEndpoint::new(blokli.clone())
+            .with_dns_override(BlokliDnsOverride::new(ip, Some(3002)));
+        let upstream = PixEntryPool::default().to_upstream(&pinned_port, None);
+        assert_eq!(
+            upstream.blokli_dns_override,
+            Some(std::net::SocketAddr::new(ip, 3002))
+        );
+
+        let url_port =
+            BlokliEndpoint::new(blokli.clone()).with_dns_override(BlokliDnsOverride::new(ip, None));
+        let upstream = PixEntryPool::default().to_upstream(&url_port, None);
+        assert_eq!(
+            upstream.blokli_dns_override,
+            Some(std::net::SocketAddr::new(ip, 0))
+        );
+
+        let upstream = PixEntryPool::default().to_upstream(&BlokliEndpoint::new(blokli), None);
+        assert_eq!(upstream.blokli_dns_override, None);
     }
 
     /// The debounce windows are the ones to watch: a bare `serde(default)` on them upstream once
