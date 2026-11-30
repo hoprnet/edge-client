@@ -3712,8 +3712,7 @@ dependencies = [
  "hopr-ct-full-network",
  "hopr-lib",
  "hopr-network-graph",
- "hopr-strategy 10.0.0",
- "hopr-strategy 11.0.0",
+ "hopr-strategy",
  "hopr-ticket-manager",
  "hopr-transport-p2p",
  "mimalloc",
@@ -5046,53 +5045,6 @@ dependencies = [
 
 [[package]]
 name = "hopr-strategy"
-version = "10.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9167bd6bae8491fd7ec93f9b12a58a07059be4bf489b2d91b186703437b82205"
-dependencies = [
- "anyhow",
- "async-trait",
- "babyjubjub-ec",
- "backon",
- "blokli-client",
- "bytesize",
- "chacha20poly1305 0.11.0",
- "const-hex",
- "curvy-abi",
- "curvy-chain-api",
- "curvy-chain-blokli",
- "curvy-core",
- "curvy-sdk",
- "curvy-types",
- "dashmap",
- "futures",
- "futures-concurrency",
- "futures-time",
- "hopr-api",
- "hopr-chain-connector",
- "hopr-utilities 0.21.0",
- "humantime-serde",
- "lazy_static",
- "moka",
- "parking_lot 0.13.0",
- "redb",
- "reqwest",
- "scrypt",
- "serde",
- "serde_json",
- "serde_with",
- "smart-default",
- "statrs",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "validator",
- "zeroize",
-]
-
-[[package]]
-name = "hopr-strategy"
 version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "699737cef8428049a72b2672a9f18bdb1ff8f97857fdbd4bf340ff4d63423e55"
@@ -5140,9 +5092,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-ticket-manager"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9c30745adf3140cda76d1faf6ce88a53b92f0be998ab07149d084494758443c"
+checksum = "b4dd368c550897376e6069cef8c68bb2c7f99b4fc681d8133b19bc908227fd67"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5151,7 +5103,7 @@ dependencies = [
  "futures",
  "hashbrown 0.17.1",
  "hopr-api",
- "hopr-utilities 0.20.0",
+ "hopr-utilities 0.21.0",
  "parking_lot 0.12.5",
  "postcard",
  "redb",
