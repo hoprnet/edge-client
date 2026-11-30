@@ -4905,16 +4905,16 @@ dependencies = [
 
 [[package]]
 name = "hopr-network-graph"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d4f9e796207f6ea3812f22b7c4f16a33d0d5fbadc086e5f5d8765f00b5e017a"
+checksum = "c44e43f615146382121293ebfe6f19d47246e0bf82c8a78c4e853d9404cbf940"
 dependencies = [
  "anyhow",
  "bimap",
  "futures",
  "futures-time",
  "hopr-api",
- "hopr-utilities 0.20.0",
+ "hopr-utilities 0.21.0",
  "humantime-serde",
  "indexmap 2.14.2",
  "lazy_static",
@@ -5419,7 +5419,6 @@ dependencies = [
  "socket2 0.6.5",
  "strum",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
 ]
 
