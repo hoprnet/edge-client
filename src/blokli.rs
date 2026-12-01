@@ -98,6 +98,17 @@ pub struct TicketStats {
     pub winning_probability: WinningProbability,
 }
 
+pub(crate) async fn read_ticket_stats<C>(chain: &C) -> Result<TicketStats>
+where
+    C: ChainValues,
+    crate::errors::EdgliError: From<<C as ChainValues>::Error>,
+{
+    Ok(TicketStats {
+        ticket_price: chain.minimum_ticket_price().await?,
+        winning_probability: chain.minimum_incoming_ticket_win_prob().await?,
+    })
+}
+
 /// Trait facade for HOPR incentive-layer blockchain operations that do not
 /// require an active Safe — balance queries, ticket pricing, Safe deployment,
 /// and node-wallet withdrawals used during the on-boarding flow.
@@ -231,11 +242,7 @@ where
     }
 
     pub async fn ticket_stats(&self) -> Result<TicketStats> {
-        Ok(TicketStats {
-            ticket_price: ChainValues::minimum_ticket_price(&self.connector).await?,
-            winning_probability: ChainValues::minimum_incoming_ticket_win_prob(&self.connector)
-                .await?,
-        })
+        read_ticket_stats(&self.connector).await
     }
 
     pub async fn max_fee_per_gas(&self) -> Result<u128> {

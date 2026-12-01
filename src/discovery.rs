@@ -223,7 +223,7 @@ where
 
 /// Full re-fetch cadence; only [`list_exit_nodes`] sees nodes that lost their Safe binding.
 #[cfg(feature = "runtime-tokio")]
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+pub(crate) const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
 
 #[cfg(feature = "runtime-tokio")]
 fn to_map(nodes: Vec<ExitNodeInfo>) -> HashMap<Address, ExitNodeInfo> {

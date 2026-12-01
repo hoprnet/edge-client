@@ -100,7 +100,7 @@ pub trait EdgeNodeApi: Send + Sync {
         initial: Vec<ExitNodeInfo>,
     ) -> crate::errors::Result<ExitNodeRegistry>;
 
-    /// Maintains live ticket price and minimum winning probability, seeded from the chain.
+    /// See [`Edgli::watch_ticket_params`].
     #[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
     async fn watch_ticket_params(&self) -> crate::errors::Result<TicketParamsWatcher>;
 }

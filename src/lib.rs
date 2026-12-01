@@ -39,7 +39,6 @@ pub use hopr_lib;
 pub use blokli::*;
 #[cfg(feature = "blokli")]
 pub use discovery::*;
-
 #[cfg(feature = "blokli")]
 pub use endpoint::*;
 #[cfg(feature = "blokli")]

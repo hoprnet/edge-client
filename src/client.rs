@@ -481,9 +481,6 @@ impl Edgli {
     }
 
     /// Maintains live ticket price and minimum winning probability, seeded from the chain.
-    ///
-    /// Pass the result to [`Edgli::ideal_balance_recommendation`] and
-    /// [`Edgli::describe_current_capacity_allocations`].
     pub async fn watch_ticket_params(&self) -> Result<crate::ticket_params::TicketParamsWatcher> {
         crate::ticket_params::watch_ticket_params(self.hopr.chain_api().clone()).await
     }
@@ -540,12 +537,10 @@ impl Edgli {
     pub async fn ideal_balance_recommendation(
         &self,
         cfg: &super::strategy::IncentiveConfiguration,
-        ticket_params: &crate::ticket_params::TicketParamsWatcher,
     ) -> Result<super::strategy::BalanceRecommendation> {
         let chain = self.chain_api();
-        let stats = ticket_params.current();
-        let ticket_price = stats.ticket_price;
-        let win_prob = stats.winning_probability.as_f64();
+        let ticket_price = chain.minimum_ticket_price().await?;
+        let win_prob = chain.minimum_incoming_ticket_win_prob().await?.as_f64();
         let max_fee_per_gas = crate::blokli::query_max_fee_per_gas(chain.client()).await?;
 
         let source = HasChainApi::identity(&*self.hopr).node_address;
@@ -590,12 +585,10 @@ impl Edgli {
     /// corresponding raw byte capacity (`expected_messages × SESSION_MTU`).
     pub async fn describe_current_capacity_allocations(
         &self,
-        ticket_params: &crate::ticket_params::TicketParamsWatcher,
     ) -> Result<super::strategy::CapacityAllocations> {
         let chain = self.chain_api();
-        let stats = ticket_params.current();
-        let ticket_price = stats.ticket_price;
-        let win_prob = stats.winning_probability.as_f64();
+        let ticket_price = chain.minimum_ticket_price().await?;
+        let win_prob = chain.minimum_incoming_ticket_win_prob().await?.as_f64();
 
         let node_address = HasChainApi::identity(&*self.hopr).node_address;
         let channels = IncentiveChannelOperations::channels_from(&*self.hopr, node_address).await?;

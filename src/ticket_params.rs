@@ -2,18 +2,18 @@
 //!
 //! The chain emits `TicketPriceChanged` and `WinningProbability{Increased,Decreased}` only when the
 //! value changes, never at subscription start, so [`TicketParamsWatcher`] seeds from the connector
-//! getters and re-seeds periodically as the only recovery path from a missed event.
+//! getters. It re-seeds periodically to recover from events this subscriber dropped when it fell
+//! behind; a stale connector cache is not corrected by the re-seed.
 
 use std::future::Future;
-use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use hopr_lib::api::chain::{ChainEvent, ChainEvents, ChainValues};
 
-use crate::blokli::TicketStats;
+use crate::blokli::{TicketStats, read_ticket_stats};
+use crate::discovery::RECONCILE_INTERVAL;
 use crate::errors::EdgliError;
 
-/// A single decoded ticket-parameter event; each updates only its own field of [`TicketStats`].
 #[derive(Clone, Copy, Debug)]
 enum TicketParamUpdate {
     TicketPrice(hopr_lib::api::types::primitive::prelude::HoprBalance),
@@ -35,9 +35,6 @@ fn decode_event(event: ChainEvent) -> Option<TicketParamUpdate> {
 fn same_stats(a: &TicketStats, b: &TicketStats) -> bool {
     a.ticket_price == b.ticket_price && a.winning_probability.lex_eq(&b.winning_probability)
 }
-
-/// Full re-read cadence; the only recovery path from an event the subscription dropped.
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Live view of the ticket price and minimum winning probability; owns the subscription and
 /// re-seed task.
@@ -81,17 +78,6 @@ fn apply_update(tx: &tokio::sync::watch::Sender<TicketStats>, update: TicketPara
             changed
         }
     });
-}
-
-async fn read_stats<C>(chain: &C) -> crate::errors::Result<TicketStats>
-where
-    C: ChainValues,
-    EdgliError: From<<C as ChainValues>::Error>,
-{
-    Ok(TicketStats {
-        ticket_price: chain.minimum_ticket_price().await?,
-        winning_probability: chain.minimum_incoming_ticket_win_prob().await?,
-    })
 }
 
 async fn reconcile_ticket_params<S, R, Fut>(
@@ -173,10 +159,10 @@ where
     let updates = chain
         .subscribe()?
         .filter_map(|event| futures::future::ready(decode_event(event)));
-    let initial = read_stats(&chain).await?;
+    let initial = read_ticket_stats(&chain).await?;
     let read = move || {
         let chain = chain.clone();
-        async move { read_stats(&chain).await }
+        async move { read_ticket_stats(&chain).await }
     };
 
     Ok(spawn(initial, updates, read))
@@ -185,6 +171,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use futures::channel::mpsc;
     use hopr_lib::api::types::{
@@ -205,17 +192,22 @@ mod tests {
         events: mpsc::UnboundedSender<TicketParamUpdate>,
         chain: Arc<Mutex<TicketStats>>,
         reads: Arc<std::sync::atomic::AtomicUsize>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
     }
 
     fn harness(initial: TicketStats) -> Harness {
         let (events, rx) = mpsc::unbounded();
         let chain = Arc::new(Mutex::new(initial));
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (chain_c, reads_c) = (chain.clone(), reads.clone());
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (chain_c, reads_c, fail_c) = (chain.clone(), reads.clone(), fail.clone());
         let read = move || {
-            let (chain, reads) = (chain_c.clone(), reads_c.clone());
+            let (chain, reads, fail) = (chain_c.clone(), reads_c.clone(), fail_c.clone());
             async move {
                 reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(EdgliError::TicketParamsStopped);
+                }
                 chain
                     .lock()
                     .map(|stats| *stats)
@@ -227,6 +219,7 @@ mod tests {
             events,
             chain,
             reads,
+            fail,
         }
     }
 
@@ -296,7 +289,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unchanged_value_does_not_wake_changed() -> anyhow::Result<()> {
         let initial = stats(10, 0.5)?;
         let mut h = harness(initial);
@@ -336,14 +329,36 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn ended_subscription_keeps_the_watcher_alive() -> anyhow::Result<()> {
+    #[tokio::test(start_paused = true)]
+    async fn reseeds_after_the_subscription_ends() -> anyhow::Result<()> {
         let initial = stats(10, 0.5)?;
-        let h = harness(initial);
+        let mut h = harness(initial);
 
         h.events.close_channel();
         settle().await;
+        assert!(same_stats(&initial, &h.watcher.current()));
 
+        let updated = stats(30, 0.25)?;
+        *h.chain.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = updated;
+        tokio::time::advance(RECONCILE_INTERVAL + Duration::from_secs(1)).await;
+        h.watcher.changed().await?;
+
+        assert_eq!(1, h.reads.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(same_stats(&updated, &h.watcher.current()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_reseed_keeps_the_previous_value() -> anyhow::Result<()> {
+        let initial = stats(10, 0.5)?;
+        let h = harness(initial);
+        settle().await;
+
+        h.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::advance(RECONCILE_INTERVAL + Duration::from_secs(1)).await;
+        settle().await;
+
+        assert_eq!(1, h.reads.load(std::sync::atomic::Ordering::SeqCst));
         assert!(same_stats(&initial, &h.watcher.current()));
         assert!(!h.watcher.task.is_finished());
         Ok(())
