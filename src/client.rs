@@ -480,6 +480,11 @@ impl Edgli {
         )?)
     }
 
+    /// Maintains live ticket price and minimum winning probability, seeded from the chain.
+    pub async fn watch_ticket_params(&self) -> Result<crate::ticket_params::TicketParamsWatcher> {
+        crate::ticket_params::watch_ticket_params(self.hopr.chain_api().clone()).await
+    }
+
     /// The node's on-chain address.
     ///
     /// Convenience wrapper replacing the removed `Hopr::me_onchain()` method.

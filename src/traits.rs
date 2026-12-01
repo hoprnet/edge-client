@@ -21,6 +21,8 @@ use hopr_lib::{
 use crate::discovery::ExitNodeUpdate;
 #[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
 use crate::discovery::{ExitNodeInfo, ExitNodeRegistry};
+#[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
+use crate::ticket_params::TicketParamsWatcher;
 
 /// All balance information for the node wallet and its linked Safe.
 #[derive(Clone, Debug)]
@@ -97,6 +99,10 @@ pub trait EdgeNodeApi: Send + Sync {
         &self,
         initial: Vec<ExitNodeInfo>,
     ) -> crate::errors::Result<ExitNodeRegistry>;
+
+    /// See [`Edgli::watch_ticket_params`].
+    #[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
+    async fn watch_ticket_params(&self) -> crate::errors::Result<TicketParamsWatcher>;
 }
 
 #[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
@@ -202,6 +208,10 @@ mod impl_edgli {
         ) -> crate::errors::Result<ExitNodeRegistry> {
             Edgli::watch_exit_nodes(self, initial)
         }
+
+        async fn watch_ticket_params(&self) -> crate::errors::Result<TicketParamsWatcher> {
+            Edgli::watch_ticket_params(self).await
+        }
     }
 }
 
@@ -294,6 +304,11 @@ mod tests {
             _initial: Vec<ExitNodeInfo>,
         ) -> crate::errors::Result<ExitNodeRegistry> {
             Err(crate::errors::EdgliError::DiscoveryStopped)
+        }
+
+        #[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
+        async fn watch_ticket_params(&self) -> crate::errors::Result<TicketParamsWatcher> {
+            Err(crate::errors::EdgliError::TicketParamsStopped)
         }
     }
 

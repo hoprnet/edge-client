@@ -10,6 +10,9 @@ pub mod blokli;
 #[cfg(feature = "blokli")]
 pub mod discovery;
 
+#[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
+pub mod ticket_params;
+
 #[cfg(feature = "blokli")]
 pub mod endpoint;
 
@@ -41,6 +44,8 @@ pub use endpoint::*;
 #[cfg(feature = "blokli")]
 pub use hopr_chain_connector::{BlockchainConnectorConfig, DEFAULT_REQUEST_TIMEOUT};
 pub use hopr_lib::exports::transport::path::PathPlannerConfig;
+#[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
+pub use ticket_params::*;
 // Re-exported so consumers can pass a dial to `Edgli::set_probing_dial`.
 pub use hopr_lib::exports::transport::Dial;
 // Re-exported so consumers can set per-session flow control (the `flow_control`
