@@ -485,8 +485,6 @@ impl Edgli {
     /// Pass the result to [`Edgli::ideal_balance_recommendation`] and
     /// [`Edgli::describe_current_capacity_allocations`].
     pub async fn watch_ticket_params(&self) -> Result<crate::ticket_params::TicketParamsWatcher> {
-        use hopr_lib::api::node::HasChainApi;
-
         crate::ticket_params::watch_ticket_params(self.hopr.chain_api().clone()).await
     }
 
