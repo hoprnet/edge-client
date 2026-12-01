@@ -54,6 +54,9 @@ pub enum EdgliError {
 
     #[error("exit-node discovery stopped")]
     DiscoveryStopped,
+
+    #[error("ticket-parameter watcher stopped")]
+    TicketParamsStopped,
 }
 
 pub type Result<T> = std::result::Result<T, EdgliError>;
