@@ -241,6 +241,50 @@ PIX exists to provide. `pix-curvy` is the anonymous pool, and the one `hoprd`
 builds as its production PIX binary (`strategy-pix-curvy`); the two have to be
 built from the same `hopr-strategy` release.
 
+### Gasless xDAI refuel
+
+A node that has run out of xDAI cannot pay for the transaction that would get it
+more. `cowswap::refuel` sells a little of the Safe's wxHOPR for xDAI on CoW
+Protocol without the node sending anything. The Safe owns the order and vouches
+for it through ERC-1271. The solver executes, and pays for, a single pre-hook: a
+Safe transaction signed by the node key that unwraps the wxHOPR and approves
+CoW's vault relayer for the exact sell amount. The xDAI is paid to the node
+address. Executed on its own, the signed hook moves nothing out of the Safe.
+
+```rust,ignore
+use edgli::cowswap::{self, Outcome, RefuelConfig};
+
+let cfg = RefuelConfig {
+    // Names your application in the order; an attempt resumes the open order carrying it.
+    app_code: "my-app".into(),
+    ..Default::default()
+};
+match cowswap::refuel(&endpoint, &keys.chain_key, safe_address, &cfg).await {
+    Ok(Outcome::Filled { uid }) => tracing::info!(%uid, "node xDAI topped up"),
+    Ok(Outcome::AlreadyRefueled) => {}
+    Err(error) if error.is_permanent() => { /* stop until the next restart */ }
+    Err(error) => { /* try again after a cooldown */ }
+}
+```
+
+One call is one attempt, and it runs until the order is filled or expires
+(`order_validity`, 30 minutes by default). It takes the Blokli endpoint and the
+node key but no running node: hopr-lib will not start a node that holds no more
+than `MIN_NATIVE_BALANCE`, so a refuel that needed the node would never get to
+run. An attempt that finds the node at or above `empty_below` does nothing, and
+one that finds its own order still open waits for that order instead of placing
+a second.
+
+When to attempt is left to the embedder, because only it knows whether the
+orderbook can be reached, and whether reaching it would show an address its user
+expects hidden. `cowswap::State` is the bookkeeping for that decision: one
+attempt at a time, a cooldown after one that failed or expired, and no further
+attempts after an error that `Error::is_permanent` reports.
+
+The refuel works on Gnosis Chain only. The contracts it touches are fixed
+addresses, and Blokli's chain id and token addresses are checked against them
+before anything is signed.
+
 ### Feature flags
 
 | flag            | default | effect                                                    |
@@ -250,6 +294,7 @@ built from the same `hopr-strategy` release.
 | `pix`           |   yes   | Entry-side PIX; umbrella, selects no pool on its own      |
 | `pix-test`      |   no    | PIX with the secp256k1 pool — tests and demos (see above) |
 | `pix-curvy`     |   yes   | PIX with the Baby JubJub (Curvy) pool (see above)         |
+| `cowswap`       |   yes   | Gasless xDAI refuel through CoW Protocol (see above)      |
 | `telemetry`     |   no    | OpenTelemetry OTLP export                                 |
 | `testing`       |   no    | Test-only helpers from `hopr-lib`                         |
 | `prof`          |   no    | `tokio-console` subscriber (needs `--cfg tokio_unstable`) |
@@ -267,6 +312,10 @@ nix develop -c cargo nextest run
 
 # `pix-curvy` is a default feature; the `pix-test` pool needs the defaults off
 nix develop -c cargo nextest run --no-default-features --features runtime-tokio,blokli,pix-test
+
+# the refuel's live checks, skipped by default: they read a real Blokli and ask CoW's
+# orderbook for a quote, and place no order
+HOPR_EDGE_BLOKLI_URL=https://blokli.example.com nix develop -c cargo nextest run --run-ignored ignored-only cowswap
 ```
 
 Full check suite (clippy, rustdoc, licenses, tests) via Nix:
