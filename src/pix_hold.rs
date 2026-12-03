@@ -65,9 +65,7 @@ fn routable_relayer_host(url: &url::Url) -> crate::errors::Result<&str> {
     Ok(host)
 }
 
-/// Holds and releases the relayer calls of the PIX pool; starts released.
-///
-/// A closed session's deposits are cancelled in the strategy (`PixDepositCancel`), not here.
+/// Holds and releases the relayer calls of the PIX pool; starts released. Closed sessions are `PixDepositCancel`'s.
 #[derive(Clone)]
 pub struct PixDepositHold(Arc<watch::Sender<bool>>);
 
