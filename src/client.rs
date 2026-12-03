@@ -691,6 +691,8 @@ impl Edgli {
         #[cfg(feature = "pix-curvy")]
         let mut pix_deposits: Option<crate::PixDepositHold> = None;
         #[cfg(feature = "pix-curvy")]
+        let mut pix_deposit_cancel: Option<crate::PixDepositCancel> = None;
+        #[cfg(feature = "pix-curvy")]
         let mut pix_funding: Option<super::strategy::PixFundingPolicy> = None;
         // Zero unless a funded PIX pool claims part of the Safe from the channels.
         let safe_reserve = crate::safe_policy::SafeReserve::default();
@@ -766,11 +768,12 @@ impl Edgli {
                         pix_float = Some(PixFloatHandle(Arc::clone(&held_pool)));
                         pix_deposits = Some(hold);
                         pix_funding = sub_cfg.pool.funding.clone();
-                        PixStrategy::new(upstream)
-                            .build_curvy_with_pool::<_, _, SpecDepositAddress>(
-                                held_pool,
-                                Arc::clone(&node),
-                            )?
+                        let strategy = PixStrategy::new(upstream);
+                        pix_deposit_cancel = Some(strategy.deposit_cancel());
+                        strategy.build_curvy_with_pool::<_, _, SpecDepositAddress>(
+                            held_pool,
+                            Arc::clone(&node),
+                        )?
                     };
                     Some(built)
                 }
@@ -865,6 +868,8 @@ impl Edgli {
             pix_float,
             #[cfg(feature = "pix-curvy")]
             pix_deposits,
+            #[cfg(feature = "pix-curvy")]
+            pix_deposit_cancel,
             safe_reserve,
         })
     }
@@ -925,6 +930,9 @@ pub struct ReactorHandle {
     /// `Some` when a PIX strategy runs on the Curvy pool; starts released, `hold` holds its relayer calls until `release`.
     #[cfg(feature = "pix-curvy")]
     pub pix_deposits: Option<crate::PixDepositHold>,
+    /// `Some` when a PIX strategy runs on the Curvy pool; cancels a closed session's deposits.
+    #[cfg(feature = "pix-curvy")]
+    pub pix_deposit_cancel: Option<crate::PixDepositCancel>,
     /// What the PIX pool's next refill keeps of the Safe; the channel-lifecycle strategy sees and spends only the rest.
     pub safe_reserve: crate::safe_policy::SafeReserve,
 }
