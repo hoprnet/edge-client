@@ -4844,9 +4844,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-ct-full-network"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07a2c52b431d77db92e3382a94f2a9b2d6933b0ddd8a1e06efb9f615ee8a4f9f"
+version = "0.12.1"
+source = "git+https://github.com/hoprnet/hopr-impls?branch=feature%2Fcore-1444-a-freshly-booted-edgli-finds-no-1-hop-path#2f4fb2e46136a5a68e3f8ed24490b1171eb2a843"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -4854,7 +4853,7 @@ dependencies = [
  "futures-time",
  "hopr-api",
  "hopr-network-graph",
- "hopr-utilities 0.20.0",
+ "hopr-utilities 0.21.0",
  "smart-default",
  "tokio",
  "tracing",
@@ -4905,9 +4904,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-network-graph"
-version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c44e43f615146382121293ebfe6f19d47246e0bf82c8a78c4e853d9404cbf940"
+version = "0.13.2"
+source = "git+https://github.com/hoprnet/hopr-impls?branch=feature%2Fcore-1444-a-freshly-booted-edgli-finds-no-1-hop-path#2f4fb2e46136a5a68e3f8ed24490b1171eb2a843"
 dependencies = [
  "anyhow",
  "bimap",
@@ -4926,6 +4924,7 @@ dependencies = [
  "smallvec",
  "smart-default",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "validator",
 ]
@@ -5414,7 +5413,6 @@ dependencies = [
  "libp2p-identity",
  "multiaddr",
  "pin-project",
- "rand 0.10.3",
  "serde_json",
  "socket2 0.6.5",
  "strum",
@@ -7861,7 +7859,7 @@ dependencies = [
  "quinn-udp 0.5.16",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -7901,7 +7899,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -7914,7 +7912,7 @@ checksum = "47091c86514c2e11452cb228dee77037334b99d92a23e4c69aa5982261f39247"
 dependencies = [
  "cfg_aliases",
  "libc",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "windows-sys 0.61.2",
 ]
 
