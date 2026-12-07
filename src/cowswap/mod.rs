@@ -13,6 +13,8 @@ mod api;
 mod chain;
 mod hooks;
 mod order;
+#[cfg(test)]
+mod stub;
 
 use std::fmt::{self, Display};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -48,7 +50,7 @@ pub(crate) const BUY_NATIVE: EvmAddress = address!("eeeeeeeeeeeeeeeeeeeeeeeeeeee
 /// Measured ≈ 290k inside the hook call with a transfer where the approval is now (unwrap via the ERC777 receive hook dominates).
 pub(crate) const HOOK_SAFE_GAS: u64 = 350_000;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
 /// Indexing lag past validTo before an unobserved order counts as expired.
 const EXPIRY_GRACE: Duration = Duration::from_secs(120);
 /// Too close to validTo to be worth resuming.
@@ -392,6 +394,178 @@ mod tests {
         );
         assert!(!Error::CowUnavailable("dns".into()).is_permanent());
         assert!(!Error::Expired("0x".into()).is_permanent());
+    }
+
+    const LOW: &str = "0.0001 xDai";
+    const RICH: &str = "238.5 wxHOPR";
+    const DUPLICATE: &str = r#"{"errorType":"DuplicatedOrder","description":"already there"}"#;
+
+    /// What the stubbed Blokli and orderbook answer during one attempt.
+    struct Book {
+        native: &'static str,
+        wxhopr: &'static str,
+        orders: String,
+        quote_sell: &'static str,
+        place: (u16, &'static str),
+        status: &'static str,
+    }
+
+    impl Default for Book {
+        fn default() -> Self {
+            Self {
+                native: LOW,
+                wxhopr: RICH,
+                orders: "[]".into(),
+                quote_sell: "734454209529933046",
+                place: (400, DUPLICATE),
+                status: "fulfilled",
+            }
+        }
+    }
+
+    async fn attempt(book: Book) -> Result<Outcome, Error> {
+        let url = stub::serve(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                (_, "/graphql") => (200, stub::blokli_answer(book.native, book.wxhopr)),
+                ("GET", path) if path.starts_with("/account/") => (200, book.orders.clone()),
+                ("POST", "/quote") => (
+                    200,
+                    format!(
+                        r#"{{"quote":{{"sellAmount":"{}","feeAmount":"5840216480253","validTo":{}}}}}"#,
+                        book.quote_sell,
+                        unix_now() + 1800
+                    ),
+                ),
+                ("POST", "/orders") => (book.place.0, book.place.1.to_string()),
+                _ => (
+                    200,
+                    format!(r#"{{"uid":"0x","status":"{}","validTo":1}}"#, book.status),
+                ),
+            }
+        })
+        .await;
+        let key = ChainKeypair::random();
+        let cfg = RefuelConfig {
+            api_url: url.clone(),
+            ..Default::default()
+        };
+        refuel(
+            &BlokliEndpoint::new(url),
+            &key,
+            key.public().to_address(),
+            &cfg,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_node_with_gas_is_left_alone() {
+        let outcome = attempt(Book {
+            native: "0.0102 xDai",
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.to_string(), "AlreadyRefueled");
+    }
+
+    #[tokio::test]
+    async fn an_open_order_of_ours_is_resumed() {
+        let orders = format!(
+            r#"[{{"uid":"0xresume","status":"open","validTo":{},"fullAppData":"{{\"appCode\":\"edgli\"}}"}}]"#,
+            unix_now() + 1000
+        );
+        let outcome = attempt(Book {
+            orders,
+            // Placing would fail the attempt, so a fill proves the resume.
+            place: (400, r#"{"errorType":"InvalidAppData"}"#),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.to_string(), "Filled(0xresume)");
+    }
+
+    #[tokio::test]
+    async fn a_duplicated_order_counts_as_placed() {
+        let outcome = attempt(Book::default()).await.unwrap();
+        assert!(matches!(outcome, Outcome::Filled { uid } if uid.starts_with("0x")));
+    }
+
+    #[tokio::test]
+    async fn an_order_that_expires_fails_the_attempt() {
+        let book = Book {
+            status: "expired",
+            ..Default::default()
+        };
+        assert!(matches!(attempt(book).await, Err(Error::Expired(_))));
+    }
+
+    #[tokio::test]
+    async fn a_foreign_uid_from_the_orderbook_is_permanent() {
+        let err = attempt(Book {
+            place: (201, r#""0xdead""#),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(&err, Error::UidMismatch { server, .. } if server == "0xdead"));
+        assert!(err.is_permanent());
+    }
+
+    #[tokio::test]
+    async fn a_hook_rejected_twice_gives_up() {
+        let book = Book {
+            place: (400, r#"{"errorType":"InsufficientAllowance"}"#),
+            ..Default::default()
+        };
+        assert!(matches!(attempt(book).await, Err(Error::SafeHookRejected)));
+    }
+
+    #[tokio::test]
+    async fn another_orderbook_error_is_passed_on() {
+        let err = attempt(Book {
+            place: (400, r#"{"errorType":"InvalidAppData"}"#),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(err.is_permanent(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_safe_short_of_wxhopr_does_not_place() {
+        let book = Book {
+            wxhopr: "0.1 wxHOPR",
+            ..Default::default()
+        };
+        assert!(matches!(
+            attempt(book).await,
+            Err(Error::InsufficientWxhopr { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_implausible_quote_is_refused() {
+        let book = Book {
+            quote_sell: "60000000000000000000",
+            ..Default::default()
+        };
+        assert!(matches!(attempt(book).await, Err(Error::SellTooLarge(_))));
+    }
+
+    #[tokio::test]
+    async fn an_unobserved_order_expires_after_its_deadline() {
+        let open =
+            stub::serve(|_| (200, r#"{"uid":"0x","status":"open","validTo":1}"#.into())).await;
+        let unreachable = stub::serve(|_| (404, String::new())).await;
+        for url in [open, unreachable] {
+            let api = api::Client::new(url, Duration::from_secs(5)).unwrap();
+            assert!(matches!(
+                await_fill(&api, "0xab", 0).await,
+                Err(Error::Expired(uid)) if uid == "0xab"
+            ));
+        }
     }
 
     // A fill that leaves the node empty would make the next attempt due at once.

@@ -277,6 +277,74 @@ mod tests {
         assert!(err.contains("unknown field"), "{err}");
     }
 
+    #[test]
+    fn another_token_deployment_is_refused() {
+        let swapped = format!(r#"{{"token":"{XHOPR_TOKEN}","xhopr_token":"{WXHOPR_TOKEN}"}}"#);
+        assert!(matches!(
+            check_deployment(CHAIN_ID, &swapped),
+            Err(Error::UnexpectedTokens { .. })
+        ));
+        for unreadable in ["{}", "[]", r#"{"token":"0x12","xhopr_token":"0x12"}"#] {
+            assert!(matches!(
+                check_deployment(CHAIN_ID, unreadable),
+                Err(Error::Blokli(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn an_unparsable_balance_fails_the_snapshot() {
+        for (good, bad) in [
+            ("238.512179384556959849 wxHOPR", "lots"),
+            ("0.010200033532698918 xDai", "some"),
+            (r#""count":"8""#, r#""count":"eight""#),
+        ] {
+            assert!(matches!(
+                snapshot(&CAPTURED.replace(good, bad)),
+                Err(Error::Blokli(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_is_read_through_the_pin() {
+        use crate::cowswap::stub;
+
+        let url = stub::serve(|request| {
+            let asked = request.method == "POST"
+                && request.path == "/api/graphql"
+                && request.body.contains("RefuelSnapshot");
+            match asked {
+                true => (200, stub::blokli_answer("0.5 xDai", "2 wxHOPR")),
+                false => (404, String::new()),
+            }
+        })
+        .await;
+        let named: url::Url = format!("http://blokli.invalid:{}/api/", url.port().unwrap())
+            .parse()
+            .unwrap();
+        let pin = crate::endpoint::BlokliDnsOverride::new([127, 0, 0, 1].into(), None);
+        let client = Client::new(&BlokliEndpoint::new(named).with_dns_override(pin)).unwrap();
+        let any = Address::repeat_byte(1);
+        let snapshot = client.snapshot(any, any).await.unwrap();
+        assert_eq!(
+            snapshot.safe_wxhopr,
+            U256::from(2_000_000_000_000_000_000u64)
+        );
+        assert_eq!(snapshot.safe_nonce, 8);
+    }
+
+    #[tokio::test]
+    async fn an_http_failure_is_a_blokli_error() {
+        use crate::cowswap::stub;
+
+        let url = stub::serve(|_| (500, String::new())).await;
+        let client = Client::new(&BlokliEndpoint::new(url)).unwrap();
+        // `post` skips the retries `snapshot` would spend on this.
+        let result = client.post(&json!({})).await;
+        assert!(matches!(result, Err(Error::Blokli(_))));
+    }
+
     /// Covers what the captured answer cannot: the DNS pin, the schema header and unprefixed address variables.
     /// Reads the Blokli at `HOPR_EDGE_BLOKLI_URL`, the variable the `edgli` binary takes it from.
     #[tokio::test]

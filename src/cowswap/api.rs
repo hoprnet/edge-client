@@ -241,6 +241,7 @@ mod tests {
     use alloy::primitives::address;
 
     use super::*;
+    use crate::cowswap::{order, stub};
 
     /// The embedder the captured documents below come from.
     const APP_CODE: &str = "gnosis_vpn";
@@ -301,6 +302,104 @@ mod tests {
         assert_eq!(quote.sell_amount, U256::from(734_454_209_529_933_046u64));
         assert_eq!(quote.fee_amount, U256::from(5_840_216_480_253u64));
         assert_eq!(quote.valid_to, 1_790_931_183);
+    }
+
+    async fn client(
+        handler: impl Fn(&stub::Request) -> (u16, String) + Send + Sync + 'static,
+    ) -> Client {
+        Client::new(stub::serve(handler).await, Duration::from_secs(5)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_call_reaches_its_route() {
+        let client = client(|request| {
+            let body = match (request.method.as_str(), request.path.as_str()) {
+                (
+                    "GET",
+                    "/account/0x0000000000000000000000000000000000000001/orders?offset=0&limit=10",
+                ) => r#"[{"uid":"0xab","status":"open","validTo":7}]"#,
+                ("POST", "/quote") if request.body.contains(r#""kind":"buy""#) => {
+                    r#"{"quote":{"sellAmount":"9","feeAmount":"2","validTo":7}}"#
+                }
+                ("POST", "/orders") if request.body.contains(r#""fullBalanceCheck":true"#) => {
+                    r#""0xplaced""#
+                }
+                ("GET", "/orders/0xab") => r#"{"uid":"0xab","status":"fulfilled","validTo":7}"#,
+                _ => return (404, String::new()),
+            };
+            (200, body.to_string())
+        })
+        .await;
+        let safe = address!("0000000000000000000000000000000000000001");
+
+        let orders = client.account_orders(safe).await.unwrap();
+        assert_eq!(orders[0].uid, "0xab");
+        let quote = client
+            .quote(safe, safe, U256::from(1), Duration::from_secs(60), "{}")
+            .await
+            .unwrap();
+        assert_eq!((quote.sell_amount, quote.valid_to), (U256::from(9), 7));
+        let order = order::sell_order(safe, U256::from(9), U256::from(1), 7, Default::default());
+        let uid = client.post_order(&order, safe, &[0; 65], "{}").await;
+        assert_eq!(uid.unwrap(), "0xplaced");
+        assert_eq!(
+            client.order_status("0xab").await.unwrap(),
+            OrderStatus::Fulfilled
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_error_is_final_and_keeps_the_orderbook_reason() {
+        let client = client(|request| match request.path.as_str() {
+            "/orders/typed" => (
+                404,
+                r#"{"errorType":"NotFound","description":"no such order"}"#.into(),
+            ),
+            "/orders/plain" => (400, "nope".into()),
+            _ => (200, "not json".into()),
+        })
+        .await;
+        let failure = |uid: &'static str| {
+            let client = &client;
+            async move {
+                match client.order_status(uid).await.unwrap_err() {
+                    Error::Api {
+                        status,
+                        error_type,
+                        description,
+                    } => (status, error_type, description),
+                    other => panic!("{other}"),
+                }
+            }
+        };
+        assert_eq!(
+            failure("typed").await,
+            (404, "NotFound".into(), "no such order".into())
+        );
+        assert_eq!(failure("plain").await, (400, String::new(), "nope".into()));
+        assert_eq!(failure("garbled").await.1, "InvalidResponse");
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_orderbook_is_told_apart() {
+        let client = client(|request| match request.path.as_str() {
+            "/blocked" => (403, "blocked".into()),
+            _ => (502, "bad gateway".into()),
+        })
+        .await;
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        // `once` skips the retries `send` would spend on these.
+        for url in [
+            format!("{}/blocked", client.base),
+            format!("{}/down", client.base),
+            closed,
+        ] {
+            let result = client.once::<OrderRecord>(&|| client.http.get(&url)).await;
+            assert!(matches!(result, Err(Error::CowUnavailable(_))), "{url}");
+        }
     }
 
     /// Read-only against `HOPR_EDGE_COW_API_URL` (default production): the hook in the appData must raise the quoted fee.
