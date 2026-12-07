@@ -237,11 +237,11 @@ pub async fn refuel(
 ) -> Result<Outcome, Error> {
     let signer = PrivateKeySigner::from_slice(chain_key.secret().as_ref())
         .map_err(|e| Error::Signing(e.to_string()))?;
-    let blokli = chain::Client::new(blokli_endpoint)?;
+    let blokli = blokli_endpoint.build_client();
     let api = api::Client::new(cfg.api_url.clone(), cfg.request_timeout)?;
     let (safe, eoa) = (evm(safe), evm(chain_key.public().to_address()));
 
-    let mut snapshot = blokli.snapshot(safe, eoa).await?;
+    let mut snapshot = chain::snapshot(&blokli, safe, eoa).await?;
     if snapshot.eoa_native >= cfg.empty_below {
         tracing::info!(native = %snapshot.eoa_native, "node xDAI is no longer empty - skipping refuel");
         return Ok(Outcome::AlreadyRefueled);
@@ -320,7 +320,7 @@ pub async fn refuel(
                     return Err(Error::SafeHookRejected);
                 }
                 safe_rebuilt = true;
-                snapshot = blokli.snapshot(safe, eoa).await?;
+                snapshot = chain::snapshot(&blokli, safe, eoa).await?;
                 tracing::debug!(
                     safe_nonce = snapshot.safe_nonce,
                     "rebuilding the safe hook after a rejected simulation"
@@ -426,7 +426,10 @@ mod tests {
     async fn attempt(book: Book) -> Result<Outcome, Error> {
         let url = stub::serve(move |request| {
             match (request.method.as_str(), request.path.as_str()) {
-                (_, "/graphql") => (200, stub::blokli_answer(book.native, book.wxhopr)),
+                (_, "/graphql") => (
+                    200,
+                    stub::blokli_answer(&request.body, book.native, book.wxhopr),
+                ),
                 ("GET", path) if path.starts_with("/account/") => (200, book.orders.clone()),
                 ("POST", "/quote") => (
                     200,

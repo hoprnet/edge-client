@@ -71,18 +71,36 @@ fn parse(raw: &[u8]) -> Option<Request> {
     })
 }
 
-/// A Blokli snapshot answer on the Gnosis deployment with the given node xDAI and Safe wxHOPR.
-pub(crate) fn blokli_answer(native: &str, wxhopr: &str) -> String {
-    json!({"data": {
-        "chainInfo": {
+/// What a Blokli on the Gnosis deployment answers each typed query of a snapshot with.
+pub(crate) fn blokli_answer(query: &str, native: &str, wxhopr: &str) -> String {
+    let data = if query.contains("chainInfo") {
+        json!({"chainInfo": {
             "__typename": "ChainInfo",
+            "channelClosureGracePeriod": "300",
+            "channelDst": null,
+            "blockNumber": 1,
             "chainId": 100,
+            "gasPrice": null,
+            "ledgerDst": null,
+            "maxFeePerGas": null,
+            "maxPriorityFeePerGas": null,
+            "minTicketWinningProbability": 1.0,
+            "keyBindingFee": "0.01 wxHOPR",
+            "safeRegistryDst": null,
+            "ticketPrice": "1 wxHOPR",
+            "network": "stub",
             "contractAddresses": r#"{"xhopr_token":"0xd057604a14982fe8d88c5fc25aac3267ea142a08","token":"0xd4fdec44db9d44b8f2b6d529620f9c0c7066a2c1"}"#,
-        },
-        "eoaNative": {"__typename": "NativeBalance", "balance": native},
-        "safeNonce": {"__typename": "TransactionCount", "count": "8"},
-        "safeWxhopr": {"__typename": "HoprBalance", "balance": wxhopr},
-        "safeXhopr": {"__typename": "HoprBalance", "balance": "0 xHOPR"},
-    }})
-    .to_string()
+            "expectedBlockTime": "5",
+            "finality": "3",
+        }})
+    } else if query.contains("nativeBalance") {
+        json!({"nativeBalance": {"__typename": "NativeBalance", "balance": native}})
+    } else if query.contains("transactionCount") {
+        json!({"transactionCount": {"__typename": "TransactionCount", "count": "8"}})
+    } else if query.contains("XHOPR") {
+        json!({"hoprBalance": {"__typename": "HoprBalance", "balance": "0 xHOPR"}})
+    } else {
+        json!({"hoprBalance": {"__typename": "HoprBalance", "balance": wxhopr}})
+    };
+    json!({ "data": data }).to_string()
 }
