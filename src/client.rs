@@ -754,22 +754,27 @@ impl Edgli {
                         let password = upstream.pix_recovery_password(
                             "the Curvy pool's state file is sealed under it",
                         )?;
+                        let strategy = PixStrategy::new(upstream);
+                        let deposit_cancel = strategy.deposit_cancel();
                         let relayer_http = crate::pix_hold::relayer_http_client(&sub_cfg.pool)?;
-                        let pool = Arc::new(CurvyDepositPool::with_http_client(
-                            Arc::clone(&node),
-                            sub_cfg
-                                .pool
-                                .to_upstream(&self.blokli, sub_cfg.state_dir.as_deref()),
-                            &password,
-                            relayer_http,
-                        )?);
+                        // Without it, a closed session's allocation in flight is still submitted.
+                        let pool = Arc::new(
+                            CurvyDepositPool::with_http_client(
+                                Arc::clone(&node),
+                                sub_cfg
+                                    .pool
+                                    .to_upstream(&self.blokli, sub_cfg.state_dir.as_deref()),
+                                &password,
+                                relayer_http,
+                            )?
+                            .with_deposit_cancel(deposit_cancel.clone()),
+                        );
                         let (held_pool, hold) = crate::pix_hold::hold_deposits(pool);
                         let held_pool = Arc::new(held_pool);
                         pix_float = Some(PixFloatHandle(Arc::clone(&held_pool)));
                         pix_deposits = Some(hold);
                         pix_funding = sub_cfg.pool.funding.clone();
-                        let strategy = PixStrategy::new(upstream);
-                        pix_deposit_cancel = Some(strategy.deposit_cancel());
+                        pix_deposit_cancel = Some(deposit_cancel);
                         strategy.build_curvy_with_pool::<_, _, SpecDepositAddress>(
                             held_pool,
                             Arc::clone(&node),

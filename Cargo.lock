@@ -3436,7 +3436,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.9",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -5046,7 +5046,7 @@ dependencies = [
 [[package]]
 name = "hopr-strategy"
 version = "12.0.0"
-source = "git+https://github.com/hoprnet/hopr-strategy?branch=ronnyesterluss%2Fgno-1533-pix-a-closed-sessions-deposit-stays#694ad217afccf1ced472c500cab7bc81632057b9"
+source = "git+https://github.com/hoprnet/hopr-strategy?branch=ronnyesterluss%2Fgno-1533-pix-a-closed-sessions-deposit-stays#e26fc8efbb032d6980319aa129cad6768b6a9950"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8799,9 +8799,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
