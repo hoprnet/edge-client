@@ -249,6 +249,7 @@
               // {
                 inherit cargoArtifacts;
                 cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+                cargoExtraArgs = (commonArgs.cargoExtraArgs or "") + " --locked --features cowswap";
               }
             );
 
@@ -257,6 +258,16 @@
               // {
                 inherit cargoArtifacts;
                 RUSTDOCFLAGS = denyBrokenDocLinks;
+                cargoExtraArgs = (commonArgs.cargoExtraArgs or "") + " --locked --features cowswap";
+              }
+            );
+
+            # nextest skips doctests, so the examples in the docs are compiled here.
+            doctest = craneLib.cargoDocTest (
+              commonArgs
+              // {
+                inherit cargoArtifacts;
+                cargoExtraArgs = (commonArgs.cargoExtraArgs or "") + " --locked --features cowswap";
               }
             );
 
@@ -327,6 +338,7 @@
                 partitions = 1;
                 partitionType = "count";
                 cargoNextestPartitionsExtraArgs = "--no-tests=pass";
+                cargoExtraArgs = (commonArgs.cargoExtraArgs or "") + " --locked --features cowswap";
               }
             );
 
@@ -397,7 +409,7 @@
             type = "app";
             program = toString (
               pkgs.writeShellScript "coverage-unit" ''
-                nix develop .#coverage -c cargo llvm-cov --workspace --lib --lcov --output-path coverage.lcov
+                nix develop .#coverage -c cargo llvm-cov --workspace --lib --features cowswap --lcov --output-path coverage.lcov
               ''
             );
           };

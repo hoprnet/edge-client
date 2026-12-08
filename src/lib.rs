@@ -10,6 +10,10 @@ pub mod blokli;
 #[cfg(feature = "blokli")]
 pub mod discovery;
 
+// Not re-exported at the root: `State`, `Outcome` and `Error` only read well under its name.
+#[cfg(feature = "cowswap")]
+pub mod cowswap;
+
 #[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
 pub mod ticket_params;
 

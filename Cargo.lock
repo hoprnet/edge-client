@@ -2132,6 +2132,7 @@ checksum = "cffb0e931875b666fc4fcb20fee52e9bbd1ef836fd9e9e04ec21555f9f85f7ef"
 dependencies = [
  "fastrand",
  "futures-timer",
+ "tokio",
 ]
 
 [[package]]
@@ -3701,6 +3702,7 @@ dependencies = [
  "anyhow",
  "async-signal",
  "async-trait",
+ "backon",
  "blokli-client",
  "bytesize",
  "cfg-if",

@@ -55,6 +55,16 @@ pix-test = ["pix", "hopr-lib/pix-secp256k1", "hopr-strategy/strategy-pix-test"]
 # any client build is anonymous. Mutually exclusive with pix-test.
 pix-curvy = ["pix", "hopr-lib/pix-bjj", "hopr-strategy/strategy-pix-curvy"]
 
+# Gasless xDAI refuel: sells Safe wxHOPR on CoW Protocol for the node's gas. It reads Blokli and
+# polls the order on a timer, hence the two features; the orderbook itself is JSON over HTTPS.
+cowswap = [
+  "runtime-tokio",
+  "blokli",
+  "dep:backon",
+  "reqwest/json",
+  "reqwest/rustls",
+]
+
 # tokio-console profiling of the `edgli` binary (see init_logger in src/main.rs). Build with
 # the `tracer` profile so TRACE-level task spans stay compiled in (see [profile.tracer]):
 #   cargo build --profile tracer --features prof
@@ -67,6 +77,10 @@ bytesize = "2.7.0"
 smart-default = "0.7.1"
 async-signal = "0.2.14"
 async-trait = "0.1.91"
+backon = { version = "1.6.0", default-features = false, features = [
+  "std",
+  "tokio-sleep",
+], optional = true }
 cfg-if = "1.0.4"
 clap = { version = "4.6.5", features = ["derive", "env", "string"] }
 console-subscriber = { version = "0.5.0", optional = true }
