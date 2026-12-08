@@ -5046,7 +5046,7 @@ dependencies = [
 [[package]]
 name = "hopr-strategy"
 version = "12.0.0"
-source = "git+https://github.com/hoprnet/hopr-strategy?branch=ronnyesterluss%2Fgno-1533-pix-a-closed-sessions-deposit-stays#e26fc8efbb032d6980319aa129cad6768b6a9950"
+source = "git+https://github.com/hoprnet/hopr-strategy?rev=7edf74a9ea1f697947d210764dd9cd1c00db2887#7edf74a9ea1f697947d210764dd9cd1c00db2887"
 dependencies = [
  "anyhow",
  "async-trait",

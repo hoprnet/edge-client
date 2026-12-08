@@ -160,6 +160,6 @@ hopr-strategy = { version = "12.0.0", features = [
 inherits = "release"
 debug-assertions = true
 
-# Unreleased: GNO-1533's deposit cancel, stacked on hopr-strategy#162. Drop once 12.x is on crates.io.
+# Unreleased: GNO-1533's deposit cancel (hopr-strategy#192). Drop once 12.x is on crates.io.
 [patch.crates-io]
-hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", branch = "ronnyesterluss/gno-1533-pix-a-closed-sessions-deposit-stays" }
+hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "7edf74a9ea1f697947d210764dd9cd1c00db2887" }
