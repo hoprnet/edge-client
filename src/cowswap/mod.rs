@@ -27,7 +27,7 @@ use thiserror::Error;
 use tokio::time;
 use url::Url;
 
-use alloy::primitives::{Address as EvmAddress, U256, address, keccak256, uint};
+use alloy::primitives::{Address as EvmAddress, U256, address, keccak256};
 use alloy::signers::local::PrivateKeySigner;
 
 use crate::blokli::ChainKeypair;
@@ -53,8 +53,6 @@ pub(crate) const HOOK_SAFE_GAS: u64 = 350_000;
 
 /// Indexing lag past validTo before an unobserved order counts as expired.
 const EXPIRY_GRACE: Duration = Duration::from_secs(120);
-/// Tripwire against a corrupt quote: wxHOPR per xDAI bought, ~70x the price when written.
-const MAX_WXHOPR_PER_XDAI: U256 = uint!(5_000_U256);
 
 /// What one [`refuel`] attempt trades, and where.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +71,9 @@ pub struct RefuelConfig {
     pub target: XDaiBalance,
     /// Sell-side buffer in basis points; unused buffer comes back as xDAI surplus.
     pub slippage_bps: u32,
+    /// Tripwire against a corrupt quote: the most wxHOPR sold per xDAI bought. The default is
+    /// ~70x the price when written.
+    pub max_wxhopr_per_xdai: u64,
     /// validFor of the order; a stale order expires on its own, nothing cancels it.
     pub order_validity: Duration,
     /// Bound on one orderbook request, as a blocked route may drop it silently.
@@ -92,6 +93,7 @@ impl RefuelConfig {
             empty_below: "0.0015 xDai".parse().expect("valid default empty line"),
             target: "0.01 xDai".parse().expect("valid default refuel target"),
             slippage_bps: 200,
+            max_wxhopr_per_xdai: 5_000,
             order_validity: Duration::from_secs(30 * 60),
             request_timeout: Duration::from_secs(20),
             poll_interval: Duration::from_secs(30),
@@ -295,7 +297,7 @@ pub async fn refuel(
         )
         .await?;
     let sell = order::sell_amount(quote.sell_amount, quote.fee_amount, cfg.slippage_bps);
-    if sell > target.saturating_mul(MAX_WXHOPR_PER_XDAI) {
+    if sell > target.saturating_mul(U256::from(cfg.max_wxhopr_per_xdai)) {
         return Err(Error::SellTooLarge(sell));
     }
     let valid_to = quote.valid_to;
@@ -447,10 +449,13 @@ mod tests {
     }
 
     async fn attempt(book: Book) -> Result<Outcome, Error> {
-        attempt_buying(book, "0.01 xDai").await
+        attempt_with(book, |_| {}).await
     }
 
-    async fn attempt_buying(book: Book, target: &str) -> Result<Outcome, Error> {
+    async fn attempt_with(
+        book: Book,
+        adjust: impl FnOnce(&mut RefuelConfig),
+    ) -> Result<Outcome, Error> {
         let key = ChainKeypair::random();
         let node = evm(key.public().to_address()).to_string();
         let owners = book.safe_owners.clone().unwrap_or(vec![node]);
@@ -480,12 +485,12 @@ mod tests {
             }
         })
         .await;
-        let cfg = RefuelConfig {
+        let mut cfg = RefuelConfig {
             api_url: url.clone(),
-            target: target.parse().unwrap(),
             poll_interval: Duration::ZERO,
             ..RefuelConfig::new("edgli")
         };
+        adjust(&mut cfg);
         refuel(
             &BlokliEndpoint::new(url),
             &key,
@@ -639,8 +644,14 @@ mod tests {
             quote_sell: "73445420952993304600",
             ..Default::default()
         };
-        let outcome = attempt_buying(book, "1 xDai").await;
+        let outcome = attempt_with(book, |cfg| cfg.target = "1 xDai".parse().unwrap()).await;
         assert!(matches!(outcome, Ok(Outcome::Filled { .. })));
+    }
+
+    #[tokio::test]
+    async fn the_tripwire_is_the_embedders_to_set() {
+        let outcome = attempt_with(Book::default(), |cfg| cfg.max_wxhopr_per_xdai = 50).await;
+        assert!(matches!(outcome, Err(Error::SellTooLarge(_))));
     }
 
     #[tokio::test]
