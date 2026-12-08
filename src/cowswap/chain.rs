@@ -49,16 +49,17 @@ where
         })
         .notify(|err, delay| tracing::warn!(?err, ?delay, "blokli request failed, retrying..."))
         .await
-        .map_err(|e| Error::Blokli(e.to_string()))?;
+        .map_err(|e| Error::Blokli(Box::new(e)))?;
 
-    let chain_id = u64::try_from(info.chain_id)
-        .map_err(|_| Error::Blokli(format!("chain id {}", info.chain_id)))?;
+    let chain_id = u64::try_from(info.chain_id).map_err(|_| Error::BlokliAnswer {
+        what: "chain id",
+        value: info.chain_id.to_string(),
+    })?;
     check_deployment(chain_id, &info.contract_addresses.0)?;
-    let eoa_native = native
-        .balance
-        .0
-        .parse()
-        .map_err(|e| Error::Blokli(format!("native balance {:?}: {e}", native.balance.0)))?;
+    let eoa_native = native.balance.0.parse().map_err(|_| Error::BlokliAnswer {
+        what: "native balance",
+        value: native.balance.0.clone(),
+    })?;
     Ok(Snapshot {
         eoa_native,
         safe_wxhopr: token_wei::<WxHOPR>(&wxhopr.balance.0)?,
@@ -72,14 +73,15 @@ fn check_deployment(chain_id: u64, contract_addresses: &str) -> Result<(), Error
     if chain_id != CHAIN_ID {
         return Err(Error::UnsupportedChain(chain_id));
     }
-    let addresses: HashMap<String, String> = serde_json::from_str(contract_addresses)
-        .map_err(|e| Error::Blokli(format!("contract addresses: {e}")))?;
+    let unreadable = || Error::BlokliAnswer {
+        what: "contract addresses",
+        value: contract_addresses.to_string(),
+    };
+    let addresses: HashMap<String, String> =
+        serde_json::from_str(contract_addresses).map_err(|_| unreadable())?;
     let address = |key: &str| -> Result<Address, Error> {
-        let raw = addresses
-            .get(key)
-            .ok_or_else(|| Error::Blokli(format!("contract addresses lack {key}")))?;
-        Address::from_str(raw)
-            .map_err(|e| Error::Blokli(format!("contract address {key} {raw:?}: {e}")))
+        let raw = addresses.get(key).ok_or_else(unreadable)?;
+        Address::from_str(raw).map_err(|_| unreadable())
     };
     let (token, xhopr) = (address("token")?, address("xhopr_token")?);
     if token != WXHOPR_TOKEN || xhopr != XHOPR_TOKEN {
@@ -92,7 +94,10 @@ fn check_deployment(chain_id: u64, contract_addresses: &str) -> Result<(), Error
 fn token_wei<C: Currency>(raw: &str) -> Result<U256, Error> {
     raw.parse::<Balance<C>>()
         .map(wei)
-        .map_err(|e| Error::Blokli(format!("token balance {raw:?}: {e}")))
+        .map_err(|_| Error::BlokliAnswer {
+            what: "token balance",
+            value: raw.to_string(),
+        })
 }
 
 #[cfg(test)]
@@ -171,7 +176,7 @@ mod tests {
         for unreadable in ["{}", "[]", r#"{"token":"0x12","xhopr_token":"0x12"}"#] {
             assert!(matches!(
                 check_deployment(CHAIN_ID, unreadable),
-                Err(Error::Blokli(_))
+                Err(Error::BlokliAnswer { .. })
             ));
         }
     }
@@ -180,7 +185,7 @@ mod tests {
     async fn an_unparsable_balance_fails_the_snapshot() {
         for (native, wxhopr) in [("some", "2 wxHOPR"), ("0.5 xDai", "lots")] {
             let result = read(move |body| stub::blokli_answer(body, native, wxhopr)).await;
-            assert!(matches!(result, Err(Error::Blokli(_))));
+            assert!(matches!(result, Err(Error::BlokliAnswer { .. })));
         }
     }
 

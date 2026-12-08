@@ -77,16 +77,28 @@ fn is_ours(order: &OrderRecord, app_code: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Newest open order of ours with enough validity left to be worth resuming.
+/// Newest open order of ours that can still fill; a second one next to it could fill as well.
 pub(crate) fn live_order<'a>(
     orders: &'a [OrderRecord],
     app_code: &str,
-    min_valid_to: u64,
+    now: u64,
+) -> Option<&'a OrderRecord> {
+    orders.iter().find(|o| {
+        is_ours(o, app_code) && o.status == OrderStatus::Open && u64::from(o.valid_to) > now
+    })
+}
+
+/// An order of ours filled within its validity window, so at most one order validity ago.
+pub(crate) fn recent_fill<'a>(
+    orders: &'a [OrderRecord],
+    app_code: &str,
+    now: u64,
+    grace: u64,
 ) -> Option<&'a OrderRecord> {
     orders.iter().find(|o| {
         is_ours(o, app_code)
-            && o.status == OrderStatus::Open
-            && u64::from(o.valid_to) > min_valid_to
+            && o.status == OrderStatus::Fulfilled
+            && u64::from(o.valid_to) + grace > now
     })
 }
 
@@ -98,7 +110,7 @@ impl Client {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(timeout)
             .build()
-            .map_err(|e| Error::CowUnavailable(e.to_string()))?;
+            .map_err(Error::CowUnreachable)?;
         Ok(Self {
             http,
             base: base.as_str().trim_end_matches('/').to_string(),
@@ -181,7 +193,7 @@ impl Client {
         Ok(record.status)
     }
 
-    /// Transport errors, 5xx, 403 and 429 mean "CoW is not available" and are retried briefly; other 4xx are final.
+    /// Transport errors, 5xx, 403 and 429 mean "CoW is not available" and are retried briefly; anything else is final.
     async fn send<T: DeserializeOwned>(
         &self,
         what: &'static str,
@@ -189,7 +201,7 @@ impl Client {
     ) -> Result<T, Error> {
         (|| self.once(&build))
             .retry(super::backoff())
-            .when(|err| matches!(err, Error::CowUnavailable(_)))
+            .when(|err| matches!(err, Error::CowUnreachable(_) | Error::CowUnavailable { .. }))
             .notify(|err, delay| {
                 tracing::warn!(?err, ?delay, what, "cow api request failed, retrying...")
             })
@@ -204,17 +216,13 @@ impl Client {
             .headers(super::json_headers())
             .send()
             .await
-            .map_err(|e| Error::CowUnavailable(e.to_string()))?;
+            .map_err(Error::CowUnreachable)?;
         let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| Error::CowUnavailable(e.to_string()))?;
+        let body = response.text().await.map_err(Error::CowUnreachable)?;
         if status.is_success() {
-            return serde_json::from_str(&body).map_err(|e| Error::Api {
+            return serde_json::from_str(&body).map_err(|source| Error::InvalidResponse {
                 status: status.as_u16(),
-                error_type: "InvalidResponse".into(),
-                description: e.to_string(),
+                source,
             });
         }
         if status.is_server_error()
@@ -223,7 +231,10 @@ impl Client {
                 StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
             )
         {
-            return Err(Error::CowUnavailable(format!("{status}: {body}")));
+            return Err(Error::CowUnavailable {
+                status: status.as_u16(),
+                body,
+            });
         }
         let (error_type, description) = serde_json::from_str::<ApiErrorBody>(&body)
             .map(|e| (e.error_type, e.description))
@@ -275,6 +286,20 @@ mod tests {
     fn live_order_leaves_another_embedders_order_alone() {
         let orders = vec![record(OrderStatus::Open, 2_000, Some(APP_CODE))];
         assert!(live_order(&orders, "another-app", 1_060).is_none());
+    }
+
+    #[test]
+    fn recent_fill_is_an_order_of_ours_filled_inside_its_validity() {
+        let orders = vec![
+            record(OrderStatus::Fulfilled, 5_000, Some("other-app")),
+            record(OrderStatus::Open, 5_000, Some(APP_CODE)),
+            record(OrderStatus::Fulfilled, 2_000, Some(APP_CODE)),
+        ];
+        assert_eq!(
+            recent_fill(&orders, APP_CODE, 2_100, 120).unwrap().valid_to,
+            2_000
+        );
+        assert!(recent_fill(&orders, APP_CODE, 2_120, 120).is_none());
     }
 
     #[test]
@@ -377,7 +402,10 @@ mod tests {
             (404, "NotFound".into(), "no such order".into())
         );
         assert_eq!(failure("plain").await, (400, String::new(), "nope".into()));
-        assert_eq!(failure("garbled").await.1, "InvalidResponse");
+        assert!(matches!(
+            client.order_status("garbled").await,
+            Err(Error::InvalidResponse { status: 200, .. })
+        ));
     }
 
     #[tokio::test]
@@ -392,14 +420,17 @@ mod tests {
             format!("http://{}", listener.local_addr().unwrap())
         };
         // `once` skips the retries `send` would spend on these.
-        for url in [
-            format!("{}/blocked", client.base),
-            format!("{}/down", client.base),
-            closed,
-        ] {
-            let result = client.once::<OrderRecord>(&|| client.http.get(&url)).await;
-            assert!(matches!(result, Err(Error::CowUnavailable(_))), "{url}");
+        let once = |url: String| {
+            let client = &client;
+            async move { client.once::<OrderRecord>(&|| client.http.get(&url)).await }
+        };
+        for (path, expected) in [("blocked", 403), ("down", 502)] {
+            let result = once(format!("{}/{path}", client.base)).await;
+            assert!(
+                matches!(result, Err(Error::CowUnavailable { status, .. }) if status == expected)
+            );
         }
+        assert!(matches!(once(closed).await, Err(Error::CowUnreachable(_))));
     }
 
     /// Read-only against `HOPR_EDGE_COW_API_URL` (default production): the hook in the appData must raise the quoted fee.

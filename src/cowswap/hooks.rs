@@ -156,7 +156,7 @@ pub(crate) fn safe_hook(
     let tx = safe_tx(data.into(), nonce);
     let signature = signer
         .sign_hash_sync(&tx.eip712_signing_hash(&safe_domain(safe)))
-        .map_err(|e| Error::Signing(e.to_string()))?;
+        .map_err(Error::Signing)?;
     let call = execTransactionCall {
         to: tx.to,
         value: tx.value,

@@ -116,12 +116,8 @@ pub(crate) fn sign_order(
             safe,
             order.eip712_signing_hash(&domain()),
         ))
-        .map_err(|e| Error::Signing(e.to_string()))?;
+        .map_err(Error::Signing)?;
     Ok(signature.as_bytes())
-}
-
-pub(crate) fn slippage_bps(fraction: f64) -> u32 {
-    (fraction * 10_000.0).round() as u32
 }
 
 /// Quote amounts are pre-fee; the signed fee is zero, so the fee and the buffer go into the sell side.
@@ -220,13 +216,6 @@ mod tests {
             sell_amount(U256::from(1u64), U256::ZERO, 1),
             U256::from(2u64)
         );
-    }
-
-    #[test]
-    fn slippage_fraction_converts_to_whole_bps() {
-        assert_eq!(slippage_bps(0.02), 200);
-        assert_eq!(slippage_bps(0.005), 50);
-        assert_eq!(slippage_bps(0.0), 0);
     }
 
     #[test]

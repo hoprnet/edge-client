@@ -6,8 +6,8 @@
 //! The xHOPR never leaves the Safe except into the settlement.
 //!
 //! [`refuel`] is one attempt and needs no running node, so it can fund a node that lacks the gas to
-//! start. When to attempt is the embedder's call, as only it knows whether the orderbook is
-//! reachable; [`State`] is what it keeps between attempts.
+//! start. When to attempt, and how long to wait after a failed one, is the embedder's call, as only
+//! it knows whether the orderbook is reachable; [`Error::is_permanent`] tells it when to stop.
 
 mod api;
 mod chain;
@@ -32,6 +32,7 @@ use alloy::signers::local::PrivateKeySigner;
 
 use crate::blokli::ChainKeypair;
 use crate::endpoint::BlokliEndpoint;
+use crate::errors::EdgliError;
 
 /// CoW's production orderbook for Gnosis Chain; staging is `https://barn.api.cow.fi/xdai/api/v1`.
 pub const DEFAULT_API_URL: &str = "https://api.cow.fi/xdai/api/v1";
@@ -47,14 +48,11 @@ pub(crate) const WXHOPR_TOKEN: EvmAddress = address!("d4fdec44db9d44b8f2b6d52962
 pub(crate) const XHOPR_TOKEN: EvmAddress = address!("d057604a14982fe8d88c5fc25aac3267ea142a08");
 /// CoW's sentinel for buying the native token.
 pub(crate) const BUY_NATIVE: EvmAddress = address!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
-/// Measured ≈ 290k inside the hook call with a transfer where the approval is now (unwrap via the ERC777 receive hook dominates).
+/// The hook measured about 290k gas, most of it the unwrap's ERC777 receive hook; the rest is margin.
 pub(crate) const HOOK_SAFE_GAS: u64 = 350_000;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
 /// Indexing lag past validTo before an unobserved order counts as expired.
 const EXPIRY_GRACE: Duration = Duration::from_secs(120);
-/// Too close to validTo to be worth resuming.
-const MIN_REMAINING_VALIDITY: u64 = 60;
 /// Tripwire against a corrupt quote: ~70x the 0.01 xDAI sell.
 const MAX_SELL_WEI: U256 = uint!(50_000_000_000_000_000_000_U256);
 
@@ -64,7 +62,7 @@ pub struct RefuelConfig {
     /// The CoW orderbook to trade on.
     pub api_url: Url,
     /// Names the embedder in every order's appData. An attempt resumes the open order carrying
-    /// it, so it has to stay the same from one attempt to the next.
+    /// it, so it has to stay the same from one attempt to the next and differ between embedders.
     pub app_code: String,
     /// Node xDAI below which the node counts as out of gas; an attempt that finds it at or above
     /// does nothing. The default leaves headroom over the [`hopr_lib::MIN_NATIVE_BALANCE`] a
@@ -73,48 +71,30 @@ pub struct RefuelConfig {
     /// xDAI bought per refuel. A fill has to lift the node over `empty_below`, or the next
     /// attempt is due at once.
     pub target: XDaiBalance,
-    /// Sell-side buffer as a fraction; unused buffer comes back as xDAI surplus.
-    pub slippage: f64,
+    /// Sell-side buffer in basis points; unused buffer comes back as xDAI surplus.
+    pub slippage_bps: u32,
     /// validFor of the order; a stale order expires on its own, nothing cancels it.
     pub order_validity: Duration,
     /// Bound on one orderbook request, as a blocked route may drop it silently.
     pub request_timeout: Duration,
+    /// Gap between two looks at a placed order.
+    pub poll_interval: Duration,
 }
 
-impl Default for RefuelConfig {
-    fn default() -> Self {
+impl RefuelConfig {
+    /// The defaults for everything but `app_code`, which is the embedder's to choose.
+    pub fn new(app_code: impl Into<String>) -> Self {
         Self {
             api_url: DEFAULT_API_URL
                 .parse()
                 .expect("valid default orderbook url"),
-            app_code: "edgli".into(),
+            app_code: app_code.into(),
             empty_below: "0.0015 xDai".parse().expect("valid default empty line"),
             target: "0.01 xDai".parse().expect("valid default refuel target"),
-            slippage: 0.02,
+            slippage_bps: 200,
             order_validity: Duration::from_secs(30 * 60),
             request_timeout: Duration::from_secs(20),
-        }
-    }
-}
-
-/// What an embedder keeps between attempts to decide whether the next one may start.
-#[derive(Debug)]
-pub enum State {
-    Idle,
-    InFlight,
-    /// Since when; set after a failed or expired attempt, a fill does not wait.
-    CoolingDown(SystemTime),
-    /// A permanent error (wrong chain, our own encoding); stays until the process restarts.
-    Disabled,
-}
-
-impl State {
-    pub fn cooldown_remaining(&self, cooldown: Duration, now: SystemTime) -> Option<Duration> {
-        match self {
-            State::CoolingDown(at) => {
-                cooldown.checked_sub(now.duration_since(*at).unwrap_or_default())
-            }
-            _ => None,
+            poll_interval: Duration::from_secs(30),
         }
     }
 }
@@ -124,7 +104,7 @@ pub enum Outcome {
     Filled {
         uid: String,
     },
-    /// Gas was no longer empty when the attempt looked - a fill landed unnoticed.
+    /// Nothing to do: gas is no longer empty, or an order of ours filled so recently that Blokli may not show it yet.
     AlreadyRefueled,
 }
 
@@ -140,16 +120,27 @@ impl Display for Outcome {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
-    #[error("cow api unavailable: {0}")]
-    CowUnavailable(String),
+    #[error("cow api unreachable: {0}")]
+    CowUnreachable(#[source] reqwest::Error),
+    /// The orderbook answered that it cannot serve: 5xx, 403 or 429.
+    #[error("cow api unavailable: {status}: {body}")]
+    CowUnavailable { status: u16, body: String },
     #[error("cow api {status} {error_type}: {description}")]
     Api {
         status: u16,
         error_type: String,
         description: String,
     },
+    #[error("cow api {status} answer not understood: {source}")]
+    InvalidResponse {
+        status: u16,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("blokli error: {0}")]
-    Blokli(String),
+    Blokli(#[source] Box<EdgliError>),
+    #[error("blokli answer not understood: {what} {value:?}")]
+    BlokliAnswer { what: &'static str, value: String },
     #[error("refuel only supports gnosis chain, blokli reports chain id {0}")]
     UnsupportedChain(u64),
     #[error("token deployment unknown to the wrapper: token {token}, xhopr {xhopr}")]
@@ -163,21 +154,25 @@ pub enum Error {
     SellTooLarge(U256),
     #[error("order uid mismatch: local {local}, server {server}")]
     UidMismatch { local: String, server: String },
+    /// The hook cannot execute as built: the Safe needs more than one signature, or the node key is not an owner.
     #[error("safe hook rejected by the orderbook simulation")]
     SafeHookRejected,
     #[error("order {0} expired unfilled")]
     Expired(String),
+    #[error("order {0} was cancelled")]
+    Cancelled(String),
     #[error("signing error: {0}")]
-    Signing(String),
+    Signing(#[source] alloy::signers::Error),
 }
 
 impl Error {
-    /// Errors a retry cannot fix: wrong deployment or our own encoding.
+    /// Errors a retry cannot fix: wrong deployment, a Safe the node key cannot act for alone, or our own encoding.
     pub fn is_permanent(&self) -> bool {
         match self {
             Error::UnsupportedChain(_)
             | Error::UnexpectedTokens { .. }
-            | Error::UidMismatch { .. } => true,
+            | Error::UidMismatch { .. }
+            | Error::SafeHookRejected => true,
             Error::Api { error_type, .. } => matches!(
                 error_type.as_str(),
                 "TooMuchGas"
@@ -229,6 +224,28 @@ fn backoff() -> backon::ExponentialBuilder {
 ///
 /// `chain_key` is the node's key: it owns `safe`, signs for it, and its address receives the xDAI.
 /// Dropping the future abandons the wait only; a placed order still fills or expires on its own.
+///
+/// ```no_run
+/// # async fn example() -> anyhow::Result<()> {
+/// use edgli::cowswap::{self, Outcome, RefuelConfig};
+/// use edgli::hopr_lib::api::types::primitive::prelude::Address;
+/// use edgli::hopr_lib::builder::Keypair;
+/// use edgli::{BlokliEndpoint, ChainKeypair};
+///
+/// let endpoint = BlokliEndpoint::new("https://blokli.example.com".parse()?);
+/// let chain_key = ChainKeypair::random();
+/// let safe = Address::default();
+/// // Names your application in the order; an attempt resumes the open order carrying it.
+/// let cfg = RefuelConfig::new("my-app");
+/// match cowswap::refuel(&endpoint, &chain_key, safe, &cfg).await {
+///     Ok(Outcome::Filled { uid }) => println!("node xDAI topped up by order {uid}"),
+///     Ok(Outcome::AlreadyRefueled) => {}
+///     Err(error) if error.is_permanent() => { /* stop until the next restart */ }
+///     Err(_) => { /* try again after a cooldown */ }
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub async fn refuel(
     blokli_endpoint: &BlokliEndpoint,
     chain_key: &ChainKeypair,
@@ -236,7 +253,7 @@ pub async fn refuel(
     cfg: &RefuelConfig,
 ) -> Result<Outcome, Error> {
     let signer = PrivateKeySigner::from_slice(chain_key.secret().as_ref())
-        .map_err(|e| Error::Signing(e.to_string()))?;
+        .map_err(|e| Error::Signing(e.into()))?;
     let blokli = blokli_endpoint.build_client();
     let api = api::Client::new(cfg.api_url.clone(), cfg.request_timeout)?;
     let (safe, eoa) = (evm(safe), evm(chain_key.public().to_address()));
@@ -248,11 +265,14 @@ pub async fn refuel(
     }
 
     let history = api.account_orders(safe).await?;
-    if let Some(open) =
-        api::live_order(&history, &cfg.app_code, unix_now() + MIN_REMAINING_VALIDITY)
-    {
+    let now = unix_now();
+    if let Some(filled) = api::recent_fill(&history, &cfg.app_code, now, EXPIRY_GRACE.as_secs()) {
+        tracing::info!(uid = %filled.uid, "a refuel order just filled - waiting for blokli to show it");
+        return Ok(Outcome::AlreadyRefueled);
+    }
+    if let Some(open) = api::live_order(&history, &cfg.app_code, now) {
         tracing::info!(uid = %open.uid, "resuming the open refuel order from a previous run");
-        await_fill(&api, &open.uid, open.valid_to).await?;
+        await_fill(&api, &open.uid, open.valid_to, cfg.poll_interval).await?;
         return Ok(Outcome::Filled {
             uid: open.uid.clone(),
         });
@@ -269,11 +289,7 @@ pub async fn refuel(
             &order::app_data_json(&cfg.app_code, &placeholder),
         )
         .await?;
-    let sell = order::sell_amount(
-        quote.sell_amount,
-        quote.fee_amount,
-        order::slippage_bps(cfg.slippage),
-    );
+    let sell = order::sell_amount(quote.sell_amount, quote.fee_amount, cfg.slippage_bps);
     if sell > MAX_SELL_WEI {
         return Err(Error::SellTooLarge(sell));
     }
@@ -289,6 +305,7 @@ pub async fn refuel(
                 available: snapshot.safe_wxhopr,
             });
         }
+        // An expired order's hook holds this same nonce: if it runs first this order expires too, and the next attempt re-reads the Safe.
         let pre = [hooks::safe_hook(
             &signer,
             safe,
@@ -330,19 +347,23 @@ pub async fn refuel(
         }
     };
     tracing::info!(%uid, %sell, valid_to, "placed gasless cow order");
-    await_fill(&api, &uid, valid_to).await?;
+    await_fill(&api, &uid, valid_to, cfg.poll_interval).await?;
     Ok(Outcome::Filled { uid })
 }
 
-async fn await_fill(api: &api::Client, uid: &str, valid_to: u32) -> Result<(), Error> {
+async fn await_fill(
+    api: &api::Client,
+    uid: &str,
+    valid_to: u32,
+    poll_interval: Duration,
+) -> Result<(), Error> {
     let deadline = u64::from(valid_to) + EXPIRY_GRACE.as_secs();
     loop {
-        time::sleep(POLL_INTERVAL).await;
+        time::sleep(poll_interval).await;
         match api.order_status(uid).await {
             Ok(api::OrderStatus::Fulfilled) => return Ok(()),
-            Ok(api::OrderStatus::Expired | api::OrderStatus::Cancelled) => {
-                return Err(Error::Expired(uid.to_string()));
-            }
+            Ok(api::OrderStatus::Expired) => return Err(Error::Expired(uid.to_string())),
+            Ok(api::OrderStatus::Cancelled) => return Err(Error::Cancelled(uid.to_string())),
             Ok(_) => {}
             // Expected while the embedder's route to the orderbook is down; the order fills on-chain without us watching.
             Err(err) => tracing::warn!(?err, %uid, "refuel order poll failed"),
@@ -356,22 +377,6 @@ async fn await_fill(api: &api::Client, uid: &str, valid_to: u32) -> Result<(), E
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cooldown_remaining_only_while_cooling_down() {
-        let now = SystemTime::now();
-        let cooldown = Duration::from_secs(1800);
-        assert_eq!(State::Idle.cooldown_remaining(cooldown, now), None);
-        assert_eq!(State::InFlight.cooldown_remaining(cooldown, now), None);
-        assert_eq!(State::Disabled.cooldown_remaining(cooldown, now), None);
-        let remaining =
-            State::CoolingDown(now - Duration::from_secs(600)).cooldown_remaining(cooldown, now);
-        assert_eq!(remaining, Some(Duration::from_secs(1200)));
-        assert_eq!(
-            State::CoolingDown(now - Duration::from_secs(1801)).cooldown_remaining(cooldown, now),
-            None
-        );
-    }
 
     #[test]
     fn permanent_errors_are_classified() {
@@ -392,8 +397,14 @@ mod tests {
             }
             .is_permanent()
         );
-        assert!(!Error::CowUnavailable("dns".into()).is_permanent());
+        assert!(Error::SafeHookRejected.is_permanent());
+        let unavailable = Error::CowUnavailable {
+            status: 503,
+            body: String::new(),
+        };
+        assert!(!unavailable.is_permanent());
         assert!(!Error::Expired("0x".into()).is_permanent());
+        assert!(!Error::Cancelled("0x".into()).is_permanent());
     }
 
     const LOW: &str = "0.0001 xDai";
@@ -450,7 +461,8 @@ mod tests {
         let key = ChainKeypair::random();
         let cfg = RefuelConfig {
             api_url: url.clone(),
-            ..Default::default()
+            poll_interval: Duration::ZERO,
+            ..RefuelConfig::new("edgli")
         };
         refuel(
             &BlokliEndpoint::new(url),
@@ -472,21 +484,39 @@ mod tests {
         assert_eq!(outcome.to_string(), "AlreadyRefueled");
     }
 
-    #[tokio::test]
-    async fn an_open_order_of_ours_is_resumed() {
-        let orders = format!(
-            r#"[{{"uid":"0xresume","status":"open","validTo":{},"fullAppData":"{{\"appCode\":\"edgli\"}}"}}]"#,
-            unix_now() + 1000
-        );
-        let outcome = attempt(Book {
-            orders,
-            // Placing would fail the attempt, so a fill proves the resume.
+    /// The account history holding one order of ours; placing fails, so an `Ok` proves nothing was placed.
+    fn with_history(status: &str, valid_to: u64) -> Book {
+        Book {
+            orders: format!(
+                r#"[{{"uid":"0xours","status":"{status}","validTo":{valid_to},"fullAppData":"{{\"appCode\":\"edgli\"}}"}}]"#
+            ),
             place: (400, r#"{"errorType":"InvalidAppData"}"#),
             ..Default::default()
-        })
-        .await
-        .unwrap();
-        assert_eq!(outcome.to_string(), "Filled(0xresume)");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_order_of_ours_is_resumed_however_little_validity_it_has_left() {
+        for remaining in [1000, 5] {
+            let outcome = attempt(with_history("open", unix_now() + remaining)).await;
+            assert_eq!(outcome.unwrap().to_string(), "Filled(0xours)");
+        }
+    }
+
+    // Blokli may still show the node empty right after the settlement.
+    #[tokio::test]
+    async fn a_fresh_fill_of_ours_is_not_repeated() {
+        let outcome = attempt(with_history("fulfilled", unix_now() + 1000)).await;
+        assert!(matches!(outcome, Ok(Outcome::AlreadyRefueled)));
+    }
+
+    #[tokio::test]
+    async fn an_old_fill_of_ours_does_not_hold_back_the_next() {
+        let book = Book {
+            place: (400, DUPLICATE),
+            ..with_history("fulfilled", 1)
+        };
+        assert!(matches!(attempt(book).await, Ok(Outcome::Filled { .. })));
     }
 
     #[tokio::test]
@@ -505,6 +535,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancelled_order_is_told_apart_from_an_expired_one() {
+        let book = Book {
+            status: "cancelled",
+            ..Default::default()
+        };
+        assert!(matches!(attempt(book).await, Err(Error::Cancelled(_))));
+    }
+
+    #[tokio::test]
     async fn a_foreign_uid_from_the_orderbook_is_permanent() {
         let err = attempt(Book {
             place: (201, r#""0xdead""#),
@@ -517,12 +556,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hook_rejected_twice_gives_up() {
-        let book = Book {
+    async fn a_hook_rejected_twice_gives_up_for_good() {
+        let err = attempt(Book {
             place: (400, r#"{"errorType":"InsufficientAllowance"}"#),
             ..Default::default()
-        };
-        assert!(matches!(attempt(book).await, Err(Error::SafeHookRejected)));
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::SafeHookRejected));
+        assert!(err.is_permanent());
     }
 
     #[tokio::test]
@@ -565,7 +607,7 @@ mod tests {
         for url in [open, unreachable] {
             let api = api::Client::new(url, Duration::from_secs(5)).unwrap();
             assert!(matches!(
-                await_fill(&api, "0xab", 0).await,
+                await_fill(&api, "0xab", 0, Duration::ZERO).await,
                 Err(Error::Expired(uid)) if uid == "0xab"
             ));
         }
@@ -574,7 +616,7 @@ mod tests {
     // A fill that leaves the node empty would make the next attempt due at once.
     #[test]
     fn the_default_target_lifts_the_node_over_the_empty_line() {
-        let cfg = RefuelConfig::default();
+        let cfg = RefuelConfig::new("edgli");
         assert!(cfg.target > cfg.empty_below);
         assert!(cfg.empty_below > *hopr_lib::MIN_NATIVE_BALANCE);
     }
