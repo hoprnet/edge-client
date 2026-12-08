@@ -6,7 +6,6 @@ use hopr_lib::api::chain::{
     BatchOutcomes, DepositNotification, DepositPool, PixAddressId, PoolTransferSource,
 };
 use hopr_lib::api::types::crypto::prelude::Keypair;
-use hopr_lib::api::types::primitive::errors::GeneralError;
 use hopr_lib::api::types::primitive::prelude::{Address, HoprBalance};
 use hopr_strategy::pix::pools::curvy::PoolKeypair;
 use tokio::sync::watch;
@@ -66,23 +65,16 @@ fn routable_relayer_host(url: &url::Url) -> crate::errors::Result<&str> {
     Ok(host)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HoldState {
-    released: bool,
-    /// Bumped by [`PixDepositHold::drop_held_deposits`]; a deposit that waited across a bump is dropped.
-    drops: u64,
-}
-
-/// Holds and releases the relayer calls of the PIX pool; starts released.
+/// Holds and releases the relayer calls of the PIX pool; starts released. Closed sessions are `PixDepositCancel`'s.
 #[derive(Clone)]
-pub struct PixDepositHold(Arc<watch::Sender<HoldState>>);
+pub struct PixDepositHold(Arc<watch::Sender<bool>>);
 
 impl PixDepositHold {
     /// Relayer calls made from now on wait until [`Self::release`].
     pub fn hold(&self) {
         let mut was_released = false;
         self.0
-            .send_modify(|state| was_released = std::mem::replace(&mut state.released, false));
+            .send_modify(|released| was_released = std::mem::replace(released, false));
         if was_released {
             tracing::info!(held = true, "pix deposits held");
         }
@@ -92,56 +84,33 @@ impl PixDepositHold {
     pub fn release(&self) {
         let mut was_released = false;
         self.0
-            .send_modify(|state| was_released = std::mem::replace(&mut state.released, true));
+            .send_modify(|released| was_released = std::mem::replace(released, true));
         if !was_released {
             tracing::info!(held = false, "pix deposits released");
         }
-    }
-
-    /// Fails the deposits waiting now, as moving no funds; for when the session they pay for has closed.
-    pub fn drop_held_deposits(&self) {
-        self.0.send_modify(|state| state.drops += 1);
-        tracing::info!("held pix deposits dropped");
     }
 }
 
 /// A deposit pool whose relayer calls wait while its [`PixDepositHold`] holds them; local and Blokli calls pass through.
 pub struct HeldDepositPool<P> {
     inner: P,
-    state: watch::Receiver<HoldState>,
+    released: watch::Receiver<bool>,
 }
 
 /// Wraps `inner` in a released hold.
 pub fn hold_deposits<P>(inner: P) -> (HeldDepositPool<P>, PixDepositHold) {
-    let (tx, rx) = watch::channel(HoldState {
-        released: true,
-        drops: 0,
-    });
-    let pool = HeldDepositPool { inner, state: rx };
+    let (tx, rx) = watch::channel(true);
+    let pool = HeldDepositPool {
+        inner,
+        released: rx,
+    };
     (pool, PixDepositHold(Arc::new(tx)))
 }
 
 impl<P> HeldDepositPool<P> {
     async fn wait_for_release(&self) {
         // A dropped hold can never release, so it stops holding.
-        let _ = self.state.clone().wait_for(|state| state.released).await;
-    }
-
-    /// Like [`Self::wait_for_release`], but a drop while waiting fails the deposit.
-    async fn wait_to_deposit<E: From<GeneralError>>(&self) -> Result<(), E> {
-        let mut state = self.state.clone();
-        let entered = state.borrow().drops;
-        let Ok(now) = state
-            .wait_for(|state| state.released || state.drops != entered)
-            .await
-        else {
-            return Ok(());
-        };
-        if now.drops != entered {
-            // InvalidInput is the strategy's fund-free failure: it refunds the spend window.
-            return Err(GeneralError::InvalidInput.into());
-        }
-        Ok(())
+        let _ = self.released.clone().wait_for(|released| *released).await;
     }
 }
 
@@ -149,7 +118,6 @@ impl<P> HeldDepositPool<P> {
 impl<P> DepositPool<PoolKeypair> for HeldDepositPool<P>
 where
     P: DepositPool<PoolKeypair> + Send + Sync,
-    P::Error: From<GeneralError>,
 {
     type Error = P::Error;
     type Receipt = P::Receipt;
@@ -183,7 +151,7 @@ where
         amount: HoprBalance,
         additional_data: Self::PoolDepositData,
     ) -> Result<Self::Receipt, Self::Error> {
-        self.wait_to_deposit().await?;
+        self.wait_for_release().await;
         self.inner
             .deposit_funds_to(id, dst, amount, additional_data)
             .await
@@ -198,7 +166,7 @@ where
             Self::PoolDepositData,
         )],
     ) -> Result<BatchOutcomes<Self::Receipt, Self::Error>, Self::Error> {
-        self.wait_to_deposit().await?;
+        self.wait_for_release().await;
         self.inner.deposit_funds_to_multiple(deposits).await
     }
 
@@ -356,6 +324,8 @@ mod relayer_route_tests {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
+
+    use hopr_lib::api::types::primitive::errors::GeneralError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -578,58 +548,6 @@ mod tests {
             .notify_deposit(id, dst, HoprBalance::zero())
             .expect("deposit notification");
         assert_eq!(notification.await, Ok((id, dst, HoprBalance::zero())));
-    }
-
-    #[tokio::test]
-    async fn dropping_fails_the_waiting_deposits_as_fund_free() {
-        for deposit_call in [RelayerCall::Deposit, RelayerCall::DepositMultiple] {
-            let inner = Arc::new(CountingPool::default());
-            let (pool, hold) = hold_deposits(Arc::clone(&inner));
-            let pool = Arc::new(pool);
-            hold.hold();
-
-            let waiting = tokio::spawn(call(Arc::clone(&pool), deposit_call));
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            // Released right after, as a disconnect does: the waiting deposit must still see the drop.
-            hold.drop_held_deposits();
-            hold.release();
-            let outcome = waiting.await.expect("deposit task");
-
-            assert_eq!(outcome, Err(GeneralError::InvalidInput), "{deposit_call:?}");
-            assert_eq!(
-                inner.relayer_calls.load(Ordering::SeqCst),
-                0,
-                "{deposit_call:?}"
-            );
-            call(pool, deposit_call)
-                .await
-                .expect("a deposit after the drop");
-            assert_eq!(
-                inner.relayer_calls.load(Ordering::SeqCst),
-                1,
-                "{deposit_call:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn dropping_leaves_funding_waiting() {
-        let inner = Arc::new(CountingPool::default());
-        let (pool, hold) = hold_deposits(Arc::clone(&inner));
-        hold.hold();
-
-        let waiting = tokio::spawn(call(Arc::new(pool), RelayerCall::Fund));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        hold.drop_held_deposits();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(inner.relayer_calls.load(Ordering::SeqCst), 0);
-
-        hold.release();
-        waiting
-            .await
-            .expect("fund task")
-            .expect("funding after release");
-        assert_eq!(inner.relayer_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
