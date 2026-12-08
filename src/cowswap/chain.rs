@@ -1,10 +1,14 @@
-//! Blokli reads for the refuel: deployment check, balances and the Safe nonce. Nothing here signs or sends.
+//! Blokli reads for the refuel: deployment and signer checks, balances and the Safe nonce. Nothing here signs or sends.
 
 use std::collections::HashMap;
 use std::str::FromStr;
 
 use backon::Retryable;
-use hopr_chain_connector::blokli_client::{BlokliQueryClient, types::Token};
+use blokli_client::SafeSelector;
+use hopr_chain_connector::blokli_client::{
+    BlokliQueryClient,
+    types::{Safe, Token},
+};
 use hopr_lib::api::types::chain::exports::alloy;
 use hopr_lib::api::types::primitive::prelude::{Balance, Currency, WxHOPR, XDaiBalance, XHOPR};
 
@@ -28,18 +32,19 @@ pub(crate) async fn snapshot<C>(client: &C, safe: Address, eoa: Address) -> Resu
 where
     C: BlokliQueryClient + Sync,
 {
-    let (safe, eoa) = (safe.into_array(), eoa.into_array());
+    let (safe_key, eoa_key) = (safe.into_array(), eoa.into_array());
     let read = || async {
         futures::try_join!(
             client.query_chain_info(),
-            client.query_native_balance(&eoa),
-            client.query_token_balance(&safe, Token::WxHOPR),
-            client.query_token_balance(&safe, Token::XHOPR),
-            client.query_transaction_count(&safe),
+            client.query_native_balance(&eoa_key),
+            client.query_token_balance(&safe_key, Token::WxHOPR),
+            client.query_token_balance(&safe_key, Token::XHOPR),
+            client.query_transaction_count(&safe_key),
+            client.query_safe(SafeSelector::SafeAddress(safe_key)),
         )
         .map_err(EdgliError::from)
     };
-    let (info, native, wxhopr, xhopr, safe_nonce) = read
+    let (info, native, wxhopr, xhopr, safe_nonce, safes) = read
         .retry(super::backoff())
         .when(|err| {
             matches!(
@@ -56,6 +61,7 @@ where
         value: info.chain_id.to_string(),
     })?;
     check_deployment(chain_id, &info.contract_addresses.0)?;
+    check_signer(safes.first(), safe, eoa)?;
     let eoa_native = native.balance.0.parse().map_err(|_| Error::BlokliAnswer {
         what: "native balance",
         value: native.balance.0.clone(),
@@ -86,6 +92,36 @@ fn check_deployment(chain_id: u64, contract_addresses: &str) -> Result<(), Error
     let (token, xhopr) = (address("token")?, address("xhopr_token")?);
     if token != WXHOPR_TOKEN || xhopr != XHOPR_TOKEN {
         return Err(Error::UnexpectedTokens { token, xhopr });
+    }
+    Ok(())
+}
+
+/// The hook carries the node key's signature alone; a Safe Blokli does not index is not judged.
+fn check_signer(record: Option<&Safe>, safe: Address, node: Address) -> Result<(), Error> {
+    let Some(record) = record else {
+        tracing::debug!(%safe, "blokli holds no record of the safe - its owners are not checked");
+        return Ok(());
+    };
+    let mut owners = record.owners.iter().map(|raw| {
+        Address::from_str(raw).map_err(|_| Error::BlokliAnswer {
+            what: "safe owner",
+            value: raw.clone(),
+        })
+    });
+    if !owners.try_fold(false, |found, owner| {
+        owner.map(|owner| found || owner == node)
+    })? {
+        return Err(Error::NotSafeOwner { safe, node });
+    }
+    let threshold = match &record.threshold {
+        Some(raw) => raw.parse::<u64>().map_err(|_| Error::BlokliAnswer {
+            what: "safe threshold",
+            value: raw.clone(),
+        })?,
+        None => 1,
+    };
+    if threshold > 1 {
+        return Err(Error::SafeThreshold { safe, threshold });
     }
     Ok(())
 }
@@ -164,6 +200,46 @@ mod tests {
         })
         .await;
         assert!(matches!(result, Err(Error::UnsupportedChain(1))));
+    }
+
+    fn with_safe(
+        owners: Vec<String>,
+        threshold: Option<&'static str>,
+    ) -> impl Fn(&str) -> String + Send + Sync + 'static {
+        move |body| match body.contains("safeBy") {
+            true => stub::safe_answer(&owners, threshold),
+            false => stub::blokli_answer(body, "0.5 xDai", "2 wxHOPR"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_safe_the_node_key_signs_for_alone_is_accepted() {
+        let node = Address::repeat_byte(1).to_string();
+        for threshold in [None, Some("1")] {
+            let owners = vec![Address::repeat_byte(2).to_string(), node.clone()];
+            assert!(read(with_safe(owners, threshold)).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_safe_the_node_key_cannot_sign_for_alone_is_refused() {
+        let (node, other) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let result = read(with_safe(vec![other.to_string()], Some("1"))).await;
+        assert!(matches!(result, Err(Error::NotSafeOwner { node: key, .. }) if key == node));
+        let result = read(with_safe(vec![node.to_string()], Some("2"))).await;
+        assert!(matches!(
+            result,
+            Err(Error::SafeThreshold { threshold: 2, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_safe_record_fails_the_snapshot() {
+        let node = Address::repeat_byte(1).to_string();
+        for (owners, threshold) in [(vec!["0x12".to_string()], "1"), (vec![node], "many")] {
+            let result = read(with_safe(owners, Some(threshold))).await;
+            assert!(matches!(result, Err(Error::BlokliAnswer { .. })));
+        }
     }
 
     #[test]

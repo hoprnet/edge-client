@@ -272,7 +272,8 @@ order carrying it, so two embedders must not share one.
 
 The refuel works on Gnosis Chain only. The contracts it touches are fixed
 addresses, and Blokli's chain id and token addresses are checked against them
-before anything is signed.
+before anything is signed. So is the Safe: one the node key does not own, or one
+that needs more than one signature, is refused for good.
 
 ### Feature flags
 

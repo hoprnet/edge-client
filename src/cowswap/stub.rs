@@ -97,10 +97,25 @@ pub(crate) fn blokli_answer(query: &str, native: &str, wxhopr: &str) -> String {
         json!({"nativeBalance": {"__typename": "NativeBalance", "balance": native}})
     } else if query.contains("transactionCount") {
         json!({"transactionCount": {"__typename": "TransactionCount", "count": "8"}})
+    } else if query.contains("safeBy") {
+        json!({"safeBy": null})
     } else if query.contains("XHOPR") {
         json!({"hoprBalance": {"__typename": "HoprBalance", "balance": "0 xHOPR"}})
     } else {
         json!({"hoprBalance": {"__typename": "HoprBalance", "balance": wxhopr}})
     };
     json!({ "data": data }).to_string()
+}
+
+/// Blokli's record of a Safe with these owners.
+pub(crate) fn safe_answer(owners: &[String], threshold: Option<&str>) -> String {
+    let safe = json!({
+        "address": "0x0000000000000000000000000000000000000001",
+        "chainKey": "0x0000000000000000000000000000000000000002",
+        "owners": owners,
+        "moduleAddress": "0x0000000000000000000000000000000000000003",
+        "registeredNodes": [],
+        "threshold": threshold,
+    });
+    json!({"data": {"safeBy": {"__typename": "SafesList", "safes": [safe]}}}).to_string()
 }

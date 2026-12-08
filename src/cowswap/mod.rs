@@ -53,8 +53,8 @@ pub(crate) const HOOK_SAFE_GAS: u64 = 350_000;
 
 /// Indexing lag past validTo before an unobserved order counts as expired.
 const EXPIRY_GRACE: Duration = Duration::from_secs(120);
-/// Tripwire against a corrupt quote: ~70x the 0.01 xDAI sell.
-const MAX_SELL_WEI: U256 = uint!(50_000_000_000_000_000_000_U256);
+/// Tripwire against a corrupt quote: wxHOPR per xDAI bought, ~70x the price when written.
+const MAX_WXHOPR_PER_XDAI: U256 = uint!(5_000_U256);
 
 /// What one [`refuel`] attempt trades, and where.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,7 +154,11 @@ pub enum Error {
     SellTooLarge(U256),
     #[error("order uid mismatch: local {local}, server {server}")]
     UidMismatch { local: String, server: String },
-    /// The hook cannot execute as built: the Safe needs more than one signature, or the node key is not an owner.
+    #[error("node key {node} is not an owner of safe {safe}")]
+    NotSafeOwner { safe: EvmAddress, node: EvmAddress },
+    #[error("safe {safe} needs {threshold} signatures, the node key gives one")]
+    SafeThreshold { safe: EvmAddress, threshold: u64 },
+    /// The hook failed the simulation twice, most likely built from a Safe state Blokli has not caught up with.
     #[error("safe hook rejected by the orderbook simulation")]
     SafeHookRejected,
     #[error("order {0} expired unfilled")]
@@ -172,7 +176,8 @@ impl Error {
             Error::UnsupportedChain(_)
             | Error::UnexpectedTokens { .. }
             | Error::UidMismatch { .. }
-            | Error::SafeHookRejected => true,
+            | Error::NotSafeOwner { .. }
+            | Error::SafeThreshold { .. } => true,
             Error::Api { error_type, .. } => matches!(
                 error_type.as_str(),
                 "TooMuchGas"
@@ -290,7 +295,7 @@ pub async fn refuel(
         )
         .await?;
     let sell = order::sell_amount(quote.sell_amount, quote.fee_amount, cfg.slippage_bps);
-    if sell > MAX_SELL_WEI {
+    if sell > target.saturating_mul(MAX_WXHOPR_PER_XDAI) {
         return Err(Error::SellTooLarge(sell));
     }
     let valid_to = quote.valid_to;
@@ -397,7 +402,11 @@ mod tests {
             }
             .is_permanent()
         );
-        assert!(Error::SafeHookRejected.is_permanent());
+        assert!(!Error::SafeHookRejected.is_permanent());
+        let (safe, node) = (EvmAddress::repeat_byte(1), EvmAddress::repeat_byte(2));
+        assert!(Error::NotSafeOwner { safe, node }.is_permanent());
+        let threshold = 2;
+        assert!(Error::SafeThreshold { safe, threshold }.is_permanent());
         let unavailable = Error::CowUnavailable {
             status: 503,
             body: String::new(),
@@ -415,6 +424,8 @@ mod tests {
     struct Book {
         native: &'static str,
         wxhopr: &'static str,
+        /// `None` stands for the node key itself.
+        safe_owners: Option<Vec<String>>,
         orders: String,
         quote_sell: &'static str,
         place: (u16, &'static str),
@@ -426,6 +437,7 @@ mod tests {
             Self {
                 native: LOW,
                 wxhopr: RICH,
+                safe_owners: None,
                 orders: "[]".into(),
                 quote_sell: "734454209529933046",
                 place: (400, DUPLICATE),
@@ -435,8 +447,18 @@ mod tests {
     }
 
     async fn attempt(book: Book) -> Result<Outcome, Error> {
+        attempt_buying(book, "0.01 xDai").await
+    }
+
+    async fn attempt_buying(book: Book, target: &str) -> Result<Outcome, Error> {
+        let key = ChainKeypair::random();
+        let node = evm(key.public().to_address()).to_string();
+        let owners = book.safe_owners.clone().unwrap_or(vec![node]);
         let url = stub::serve(move |request| {
             match (request.method.as_str(), request.path.as_str()) {
+                (_, "/graphql") if request.body.contains("safeBy") => {
+                    (200, stub::safe_answer(&owners, Some("1")))
+                }
                 (_, "/graphql") => (
                     200,
                     stub::blokli_answer(&request.body, book.native, book.wxhopr),
@@ -458,9 +480,9 @@ mod tests {
             }
         })
         .await;
-        let key = ChainKeypair::random();
         let cfg = RefuelConfig {
             api_url: url.clone(),
+            target: target.parse().unwrap(),
             poll_interval: Duration::ZERO,
             ..RefuelConfig::new("edgli")
         };
@@ -556,7 +578,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hook_rejected_twice_gives_up_for_good() {
+    async fn a_hook_rejected_twice_is_left_to_a_later_attempt() {
         let err = attempt(Book {
             place: (400, r#"{"errorType":"InsufficientAllowance"}"#),
             ..Default::default()
@@ -564,6 +586,18 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, Error::SafeHookRejected));
+        assert!(!err.is_permanent());
+    }
+
+    #[tokio::test]
+    async fn a_safe_the_node_does_not_own_is_permanent() {
+        let err = attempt(Book {
+            safe_owners: Some(vec![EvmAddress::repeat_byte(7).to_string()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::NotSafeOwner { .. }));
         assert!(err.is_permanent());
     }
 
@@ -597,6 +631,16 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(attempt(book).await, Err(Error::SellTooLarge(_))));
+    }
+
+    #[tokio::test]
+    async fn a_larger_target_raises_the_tripwire() {
+        let book = Book {
+            quote_sell: "73445420952993304600",
+            ..Default::default()
+        };
+        let outcome = attempt_buying(book, "1 xDai").await;
+        assert!(matches!(outcome, Ok(Outcome::Filled { .. })));
     }
 
     #[tokio::test]
