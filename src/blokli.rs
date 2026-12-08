@@ -191,7 +191,15 @@ where
     #[tracing::instrument(skip(self), ret)]
     pub async fn retrieve_safe(&self) -> Result<Option<SafeModuleDeploymentResult>> {
         let me = self.chain_key.public().to_address();
-        let res = self.connector.safe_info(SafeSelector::Owner(me)).await?;
+        // A node registered in a Safe it does not own (e.g. a shared test Safe) is found by node address.
+        let res = match self.connector.safe_info(SafeSelector::Owner(me)).await? {
+            Some(safe) => Some(safe),
+            None => {
+                self.connector
+                    .safe_info(SafeSelector::NodeAddress(me))
+                    .await?
+            }
+        };
         match res {
             Some(safe_info) => Ok(Some(SafeModuleDeploymentResult {
                 safe_address: safe_info.address,
@@ -496,6 +504,40 @@ mod tests {
             .withdraw_wxhopr(recipient, HoprBalance::new_base(1))
             .await?;
         assert!(interactor.retrieve_safe().await?.is_none());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retrieve_safe_finds_a_safe_the_node_is_registered_in_but_does_not_own()
+    -> anyhow::Result<()> {
+        let chain_key = ChainKeypair::random();
+        let me = chain_key.public().to_address();
+        let owner: Address = [0x33u8; 20].into();
+        let shared = hopr_lib::api::chain::DeployedSafe {
+            address: [0x44u8; 20].into(),
+            owners: vec![owner],
+            module: placeholder_module_addr(),
+            registered_nodes: vec![me],
+            deployer: owner,
+        };
+
+        let client = BlokliTestStateBuilder::default()
+            .with_balances([(me, XDaiBalance::new_base(10))])
+            .with_deployed_safes([shared.clone()])
+            .with_hopr_network_chain_info("anvil-localhost")
+            .build_dynamic_client(placeholder_module_addr());
+        let interactor = SafelessInteractor::new_with_client(client, &chain_key, None).await?;
+
+        let found = interactor
+            .retrieve_safe()
+            .await?
+            .expect("shared safe found");
+        assert_eq!(found.safe_address, shared.address);
+        assert_eq!(found.module_address, shared.module);
+        // deploy_safe reuses it instead of deploying a new one
+        let deployed = interactor.deploy_safe(HoprBalance::zero()).await?;
+        assert_eq!(deployed.safe_address, shared.address);
 
         Ok(())
     }
