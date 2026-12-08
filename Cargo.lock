@@ -3436,7 +3436,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.9",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -5077,9 +5077,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-strategy"
-version = "11.0.0"
+version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "699737cef8428049a72b2672a9f18bdb1ff8f97857fdbd4bf340ff4d63423e55"
+checksum = "7572a83ddd410462f1ff746e63ec545d569816025acfcf13715518a4ca8617b9"
 dependencies = [
  "anyhow",
  "async-trait",
