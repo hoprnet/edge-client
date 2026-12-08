@@ -774,7 +774,7 @@ impl Edgli {
                         pix_float = Some(PixFloatHandle(Arc::clone(&held_pool)));
                         pix_deposits = Some(hold);
                         pix_funding = sub_cfg.pool.funding.clone();
-                        pix_deposit_cancel = Some(deposit_cancel);
+                        pix_deposit_cancel = Some(held_pool.deposit_cancel(deposit_cancel));
                         strategy.build_curvy_with_pool::<_, _, SpecDepositAddress>(
                             held_pool,
                             Arc::clone(&node),

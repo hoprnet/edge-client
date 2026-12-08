@@ -104,9 +104,7 @@ pub fn latency_path_planner_config(min_ack_rate: f64) -> PathPlannerConfig {
 #[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
 pub use client::*;
 #[cfg(feature = "pix-curvy")]
-pub use hopr_strategy::pix::strategy::PixDepositCancel;
-#[cfg(feature = "pix-curvy")]
-pub use pix_hold::PixDepositHold;
+pub use pix_hold::{PixDepositCancel, PixDepositHold};
 #[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
 pub use safe_policy::SafeReserve;
 pub use traits::{EdgeNodeApi, NodeBalances};

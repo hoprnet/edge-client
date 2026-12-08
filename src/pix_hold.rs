@@ -1,11 +1,12 @@
-//! The PIX pool's route to the Curvy relayer: its HTTP client, and holding relayer calls until the embedder's route is up.
+//! The PIX pool's route to the Curvy relayer: its HTTP client, holding relayer calls until the embedder's route is up, and cancelling a closed session's deposits.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hopr_lib::api::chain::{
     BatchOutcomes, DepositNotification, DepositPool, PixAddressId, PoolTransferSource,
 };
 use hopr_lib::api::types::crypto::prelude::Keypair;
+use hopr_lib::api::types::internal::prelude::HoprPseudonym;
 use hopr_lib::api::types::primitive::prelude::{Address, HoprBalance};
 use hopr_strategy::pix::pools::curvy::PoolKeypair;
 use tokio::sync::watch;
@@ -65,7 +66,7 @@ fn routable_relayer_host(url: &url::Url) -> crate::errors::Result<&str> {
     Ok(host)
 }
 
-/// Holds and releases the relayer calls of the PIX pool; starts released. Closed sessions are `PixDepositCancel`'s.
+/// Holds and releases the relayer calls of the PIX pool; starts released. Closed sessions are [`PixDepositCancel`]'s.
 #[derive(Clone)]
 pub struct PixDepositHold(Arc<watch::Sender<bool>>);
 
@@ -91,10 +92,74 @@ impl PixDepositHold {
     }
 }
 
+/// Cancels a closed session's deposits and tells which of them the pool already has.
+#[derive(Clone)]
+pub struct PixDepositCancel {
+    strategy: hopr_strategy::pix::strategy::PixDepositCancel,
+    submitted: Submitted,
+}
+
+impl PixDepositCancel {
+    /// Abandons `session`'s deposits, so never for a pseudonym that will be resumed.
+    ///
+    /// Returns the deposits already handed to the pool: each still completes and is counted once,
+    /// every other deposit of the session is dropped uncounted.
+    pub fn cancel_session(&self, session: HoprPseudonym) -> Vec<PixAddressId> {
+        // Cancelled first, so no deposit of the session enters the pool after the read.
+        self.strategy.cancel_session(session);
+        self.submitted.of_session(&session)
+    }
+}
+
+/// Deposits the strategy handed to the pool and has no answer for yet, held ones included.
+#[derive(Clone, Default)]
+struct Submitted(Arc<Mutex<Vec<PixAddressId>>>);
+
+impl Submitted {
+    fn enter(&self, ids: impl IntoIterator<Item = PixAddressId>) -> SubmittedGuard {
+        let ids: Vec<PixAddressId> = ids.into_iter().collect();
+        self.lock().extend(ids.iter().copied());
+        SubmittedGuard {
+            submitted: self.clone(),
+            ids,
+        }
+    }
+
+    fn of_session(&self, session: &HoprPseudonym) -> Vec<PixAddressId> {
+        self.lock()
+            .iter()
+            .filter(|id| id.session_id() == *session)
+            .copied()
+            .collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<PixAddressId>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Dropped with the pool call, so a call abandoned midway stops counting as submitted.
+struct SubmittedGuard {
+    submitted: Submitted,
+    ids: Vec<PixAddressId>,
+}
+
+impl Drop for SubmittedGuard {
+    fn drop(&mut self) {
+        let mut submitted = self.submitted.lock();
+        for id in &self.ids {
+            if let Some(at) = submitted.iter().position(|known| known == id) {
+                submitted.swap_remove(at);
+            }
+        }
+    }
+}
+
 /// A deposit pool whose relayer calls wait while its [`PixDepositHold`] holds them; local and Blokli calls pass through.
 pub struct HeldDepositPool<P> {
     inner: P,
     released: watch::Receiver<bool>,
+    submitted: Submitted,
 }
 
 /// Wraps `inner` in a released hold.
@@ -103,11 +168,23 @@ pub fn hold_deposits<P>(inner: P) -> (HeldDepositPool<P>, PixDepositHold) {
     let pool = HeldDepositPool {
         inner,
         released: rx,
+        submitted: Submitted::default(),
     };
     (pool, PixDepositHold(Arc::new(tx)))
 }
 
 impl<P> HeldDepositPool<P> {
+    /// `strategy` must be the cancel of the strategy that deposits through this pool.
+    pub fn deposit_cancel(
+        &self,
+        strategy: hopr_strategy::pix::strategy::PixDepositCancel,
+    ) -> PixDepositCancel {
+        PixDepositCancel {
+            strategy,
+            submitted: self.submitted.clone(),
+        }
+    }
+
     async fn wait_for_release(&self) {
         // A dropped hold can never release, so it stops holding.
         let _ = self.released.clone().wait_for(|released| *released).await;
@@ -151,6 +228,7 @@ where
         amount: HoprBalance,
         additional_data: Self::PoolDepositData,
     ) -> Result<Self::Receipt, Self::Error> {
+        let _submitted = self.submitted.enter([*id]);
         self.wait_for_release().await;
         self.inner
             .deposit_funds_to(id, dst, amount, additional_data)
@@ -166,6 +244,7 @@ where
             Self::PoolDepositData,
         )],
     ) -> Result<BatchOutcomes<Self::Receipt, Self::Error>, Self::Error> {
+        let _submitted = self.submitted.enter(deposits.iter().map(|(id, ..)| *id));
         self.wait_for_release().await;
         self.inner.deposit_funds_to_multiple(deposits).await
     }
@@ -548,6 +627,91 @@ mod tests {
             .notify_deposit(id, dst, HoprBalance::zero())
             .expect("deposit notification");
         assert_eq!(notification.await, Ok((id, dst, HoprBalance::zero())));
+    }
+
+    fn cancel_of(pool: &HeldDepositPool<Arc<CountingPool>>) -> PixDepositCancel {
+        let strategy = hopr_strategy::pix::strategy::PixStrategy::new(Default::default());
+        pool.deposit_cancel(strategy.deposit_cancel())
+    }
+
+    fn submit(pool: &Pool, id: PixAddressId) -> tokio::task::JoinHandle<()> {
+        let pool = Arc::clone(pool);
+        tokio::spawn(async move {
+            let dst = *PoolKeypair::random().public();
+            pool.deposit_funds_to(&id, &dst, HoprBalance::zero(), deposit_data(id))
+                .await
+                .expect("deposit");
+        })
+    }
+
+    #[tokio::test]
+    async fn a_cancel_names_only_the_sessions_deposits_the_pool_already_has() {
+        let (pool, hold) = hold_deposits(Arc::new(CountingPool::default()));
+        let cancel = cancel_of(&pool);
+        let pool: Pool = Arc::new(pool);
+        hold.hold();
+        let (closed, open) = (SimplePseudonym::random(), SimplePseudonym::random());
+        let submitted = PixAddressId::new(&closed, NonZeroU32::MIN);
+        let pending = [
+            submit(&pool, submitted),
+            submit(&pool, PixAddressId::new(&open, NonZeroU32::MIN)),
+        ];
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(cancel.cancel_session(closed), vec![submitted]);
+
+        hold.release();
+        for call in pending {
+            call.await.expect("deposit task");
+        }
+        assert!(cancel.cancel_session(closed).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_batch_in_the_pool_is_submitted_item_by_item() {
+        let (pool, hold) = hold_deposits(Arc::new(CountingPool::default()));
+        let cancel = cancel_of(&pool);
+        let pool: Pool = Arc::new(pool);
+        hold.hold();
+        let closed = SimplePseudonym::random();
+        let ids = [1, 2].map(|index| PixAddressId::new(&closed, NonZeroU32::new(index).unwrap()));
+        let other = PixAddressId::new(&SimplePseudonym::random(), NonZeroU32::MIN);
+        let batch = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                let dst = *PoolKeypair::random().public();
+                let deposits: Vec<_> = ids
+                    .into_iter()
+                    .chain([other])
+                    .map(|id| (id, dst, HoprBalance::zero(), deposit_data(id)))
+                    .collect();
+                pool.deposit_funds_to_multiple(&deposits).await.map(drop)
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut submitted = cancel.cancel_session(closed);
+        submitted.sort_by_key(|id| id.ssa_index());
+        assert_eq!(submitted, ids);
+
+        hold.release();
+        batch.await.expect("batch task").expect("batch");
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_pool_call_is_no_longer_submitted() {
+        let (pool, hold) = hold_deposits(Arc::new(CountingPool::default()));
+        let cancel = cancel_of(&pool);
+        let pool: Pool = Arc::new(pool);
+        hold.hold();
+        let closed = SimplePseudonym::random();
+        let pending = submit(&pool, PixAddressId::new(&closed, NonZeroU32::MIN));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        pending.abort();
+        let _ = pending.await;
+
+        assert!(cancel.cancel_session(closed).is_empty());
     }
 
     #[tokio::test]
