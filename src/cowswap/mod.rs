@@ -8,17 +8,24 @@
 //! [`refuel`] is one attempt and needs no running node, so it can fund a node that lacks the gas to
 //! start. When to attempt, and how long to wait after a failed one, is the embedder's call, as only
 //! it knows whether the orderbook is reachable; [`Error::is_permanent`] tells it when to stop.
+//!
+//! [`buy_wxhopr`] goes the other way, turning node xDAI into Safe wxHOPR, and reaches CoW through
+//! Blokli alone: the node sends the order on-chain to CoW's ETH-flow contract.
 
 mod api;
+mod buy;
 mod chain;
+mod ethflow;
 mod hooks;
 mod order;
 #[cfg(test)]
 mod stub;
+mod tx;
 
 use std::fmt::{self, Display};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hopr_lib::api::types::chain::errors::ChainTypesError;
 use hopr_lib::api::types::chain::exports::alloy;
 use hopr_lib::api::types::primitive::prelude::{Address, XDaiBalance};
 use hopr_lib::builder::Keypair;
@@ -33,6 +40,11 @@ use alloy::signers::local::PrivateKeySigner;
 use crate::blokli::ChainKeypair;
 use crate::endpoint::BlokliEndpoint;
 use crate::errors::EdgliError;
+
+pub use buy::{BuyConfig, BuyOutcome, PlacedOrder, buy_wxhopr, reclaim};
+
+/// xDAI a node should hold for gas: what a refuel buys and what a wxHOPR purchase leaves behind.
+pub const DEFAULT_GAS_TARGET: &str = "0.01 xDai";
 
 /// CoW's production orderbook for Gnosis Chain; staging is `https://barn.api.cow.fi/xdai/api/v1`.
 pub const DEFAULT_API_URL: &str = "https://api.cow.fi/xdai/api/v1";
@@ -91,7 +103,9 @@ impl RefuelConfig {
                 .expect("valid default orderbook url"),
             app_code: app_code.into(),
             empty_below: "0.0015 xDai".parse().expect("valid default empty line"),
-            target: "0.01 xDai".parse().expect("valid default refuel target"),
+            target: DEFAULT_GAS_TARGET
+                .parse()
+                .expect("valid default refuel target"),
             slippage_bps: 200,
             max_wxhopr_per_xdai: 5_000,
             order_validity: Duration::from_secs(30 * 60),
@@ -169,6 +183,22 @@ pub enum Error {
     Cancelled(String),
     #[error("signing error: {0}")]
     Signing(#[source] alloy::signers::Error),
+    #[error("transaction could not be signed: {0}")]
+    TxSigning(#[source] ChainTypesError),
+    /// Blokli relayed the transaction and reports it reverted, dropped or still unconfirmed.
+    #[error("{what} transaction {hash} ended {status}")]
+    TxFailed {
+        what: &'static str,
+        hash: String,
+        status: String,
+    },
+    #[error("node xDAI of {native} wei leaves nothing to sell above {keep} wei and the gas")]
+    NothingAboveKeep { native: U256, keep: U256 },
+    /// `reclaimed` tells whether the xDAI is back on the node; if not, [`reclaim`] takes `order`.
+    #[error("cow order selling {} wei of xDAI expired unfilled, reclaimed: {reclaimed}", order.sell)]
+    Unfilled { order: PlacedOrder, reclaimed: bool },
+    #[error("wrapper did not credit wxHOPR for {0} wei of xHOPR")]
+    WrapNotCredited(U256),
 }
 
 impl Error {

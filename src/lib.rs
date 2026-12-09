@@ -10,7 +10,7 @@ pub mod blokli;
 #[cfg(feature = "blokli")]
 pub mod discovery;
 
-// Not re-exported at the root: `State`, `Outcome` and `Error` only read well under its name.
+// Not re-exported at the root: `Outcome`, `BuyOutcome` and `Error` only read well under its name.
 #[cfg(feature = "cowswap")]
 pub mod cowswap;
 

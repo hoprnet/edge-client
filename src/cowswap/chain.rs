@@ -1,13 +1,14 @@
-//! Blokli reads for the refuel: deployment and signer checks, balances and the Safe nonce. Nothing here signs or sends.
+//! Blokli reads: deployment and signer checks, balances and the Safe nonce. Nothing here signs or sends.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::str::FromStr;
 
 use backon::Retryable;
 use blokli_client::SafeSelector;
 use hopr_chain_connector::blokli_client::{
     BlokliQueryClient,
-    types::{Safe, Token},
+    types::{ChainInfo, Safe, Token},
 };
 use hopr_lib::api::types::chain::exports::alloy;
 use hopr_lib::api::types::primitive::prelude::{Balance, Currency, WxHOPR, XDaiBalance, XHOPR};
@@ -15,7 +16,7 @@ use hopr_lib::api::types::primitive::prelude::{Balance, Currency, WxHOPR, XDaiBa
 use alloy::primitives::{Address, U256};
 
 use super::order::wei;
-use super::{CHAIN_ID, Error, WXHOPR_TOKEN, XHOPR_TOKEN};
+use super::{CHAIN_ID, Error, WXHOPR_TOKEN, XHOPR_TOKEN, tx};
 use crate::errors::{EdgliError, FailureKind};
 
 #[derive(Debug)]
@@ -27,13 +28,46 @@ pub(crate) struct Snapshot {
     pub safe_nonce: u64,
 }
 
-/// Everything an attempt reads; an unreachable or struggling Blokli is retried briefly, its answer is final.
+/// What the node address holds, for the purchase it pays for itself.
+#[derive(Debug)]
+pub(crate) struct Wallet {
+    pub native: U256,
+    pub xhopr: U256,
+    pub wxhopr: U256,
+    pub max_fee_per_gas: u128,
+}
+
+/// An unreachable or struggling Blokli is retried briefly, its answer is final.
+async fn retried<T, Fut>(read: impl FnMut() -> Fut) -> Result<T, Error>
+where
+    Fut: Future<Output = Result<T, EdgliError>>,
+{
+    read.retry(super::backoff())
+        .when(|err| {
+            matches!(
+                err.failure_kind(),
+                FailureKind::Unreachable | FailureKind::ServiceUnavailable
+            )
+        })
+        .notify(|err, delay| tracing::warn!(?err, ?delay, "blokli request failed, retrying..."))
+        .await
+        .map_err(|e| Error::Blokli(Box::new(e)))
+}
+
+fn native_balance(raw: &str) -> Result<XDaiBalance, Error> {
+    raw.parse().map_err(|_| Error::BlokliAnswer {
+        what: "native balance",
+        value: raw.to_string(),
+    })
+}
+
+/// Everything a refuel attempt reads.
 pub(crate) async fn snapshot<C>(client: &C, safe: Address, eoa: Address) -> Result<Snapshot, Error>
 where
     C: BlokliQueryClient + Sync,
 {
     let (safe_key, eoa_key) = (safe.into_array(), eoa.into_array());
-    let read = || async {
+    let (info, native, wxhopr, xhopr, safe_nonce, safes) = retried(|| async {
         futures::try_join!(
             client.query_chain_info(),
             client.query_native_balance(&eoa_key),
@@ -43,38 +77,54 @@ where
             client.query_safe(SafeSelector::SafeAddress(safe_key)),
         )
         .map_err(EdgliError::from)
-    };
-    let (info, native, wxhopr, xhopr, safe_nonce, safes) = read
-        .retry(super::backoff())
-        .when(|err| {
-            matches!(
-                err.failure_kind(),
-                FailureKind::Unreachable | FailureKind::ServiceUnavailable
-            )
-        })
-        .notify(|err, delay| tracing::warn!(?err, ?delay, "blokli request failed, retrying..."))
-        .await
-        .map_err(|e| Error::Blokli(Box::new(e)))?;
+    })
+    .await?;
 
-    let chain_id = u64::try_from(info.chain_id).map_err(|_| Error::BlokliAnswer {
-        what: "chain id",
-        value: info.chain_id.to_string(),
-    })?;
-    check_deployment(chain_id, &info.contract_addresses.0)?;
+    check_chain(&info)?;
     check_signer(safes.first(), safe, eoa)?;
-    let eoa_native = native.balance.0.parse().map_err(|_| Error::BlokliAnswer {
-        what: "native balance",
-        value: native.balance.0.clone(),
-    })?;
     Ok(Snapshot {
-        eoa_native,
+        eoa_native: native_balance(&native.balance.0)?,
         safe_wxhopr: token_wei::<WxHOPR>(&wxhopr.balance.0)?,
         safe_xhopr: token_wei::<XHOPR>(&xhopr.balance.0)?,
         safe_nonce,
     })
 }
 
-/// The wrapper is hard-wired to one token pair; any other deployment would make the unwrap hook revert.
+/// Everything a purchase reads, before and between its transactions.
+pub(crate) async fn wallet<C>(client: &C, eoa: Address) -> Result<Wallet, Error>
+where
+    C: BlokliQueryClient + Sync,
+{
+    let eoa_key = eoa.into_array();
+    let (info, native, xhopr, wxhopr) = retried(|| async {
+        futures::try_join!(
+            client.query_chain_info(),
+            client.query_native_balance(&eoa_key),
+            client.query_token_balance(&eoa_key, Token::XHOPR),
+            client.query_token_balance(&eoa_key, Token::WxHOPR),
+        )
+        .map_err(EdgliError::from)
+    })
+    .await?;
+
+    check_chain(&info)?;
+    Ok(Wallet {
+        native: wei(native_balance(&native.balance.0)?),
+        xhopr: token_wei::<XHOPR>(&xhopr.balance.0)?,
+        wxhopr: token_wei::<WxHOPR>(&wxhopr.balance.0)?,
+        max_fee_per_gas: tx::max_fee_per_gas(&info),
+    })
+}
+
+fn check_chain(info: &ChainInfo) -> Result<(), Error> {
+    let chain_id = u64::try_from(info.chain_id).map_err(|_| Error::BlokliAnswer {
+        what: "chain id",
+        value: info.chain_id.to_string(),
+    })?;
+    check_deployment(chain_id, &info.contract_addresses.0)
+}
+
+/// The wrapper is hard-wired to one token pair; on any other deployment its calls would revert.
 fn check_deployment(chain_id: u64, contract_addresses: &str) -> Result<(), Error> {
     if chain_id != CHAIN_ID {
         return Err(Error::UnsupportedChain(chain_id));
@@ -126,7 +176,7 @@ fn check_signer(record: Option<&Safe>, safe: Address, node: Address) -> Result<(
     Ok(())
 }
 
-/// A parse failure must surface, never read as zero: it would size the unwrap wrong.
+/// A parse failure must surface, never read as zero: it would size the unwrap or the wrap wrong.
 fn token_wei<C: Currency>(raw: &str) -> Result<U256, Error> {
     raw.parse::<Balance<C>>()
         .map(wei)
