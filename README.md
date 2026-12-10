@@ -350,8 +350,7 @@ nix develop -c cargo nextest run --no-default-features --features runtime-tokio,
 # orderbook for a quote, and place no order
 HOPR_EDGE_BLOKLI_URL=https://blokli.example.com nix develop -c cargo nextest run --features cowswap --run-ignored ignored-only cowswap
 
-# the purchase's live check sends transactions and spends xDAI, so it also wants a funded key
-# (hex, no 0x) and the Safe to pay; it sells what the key holds above 0.01 xDAI
+# the purchase's live check spends xDAI: it also wants a key (hex, no 0x) holding at least 0.02 xDAI and the Safe to pay
 HOPR_EDGE_BLOKLI_URL=https://blokli.example.com HOPR_EDGE_BUY_KEY=... HOPR_EDGE_BUY_SAFE=0x... \
   nix develop -c cargo nextest run --features cowswap --run-ignored ignored-only a_live_purchase
 ```
