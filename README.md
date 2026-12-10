@@ -277,9 +277,9 @@ that needs more than one signature, is refused for good.
 
 ### Buying wxHOPR with xDAI
 
-`cowswap::buy_wxhopr` goes the other way: a node that was funded with xDAI
-alone turns it into wxHOPR in its Safe. CoW's orderbook is never contacted.
-Everything is a transaction the node signs and Blokli relays, three in all:
+`cowswap::buy_wxhopr` goes the other way: a node that was funded with xDAI alone
+turns it into wxHOPR in its Safe. CoW's orderbook is never contacted. Everything
+is a transaction the node signs and Blokli relays, three in all:
 
 1. `createOrder` on CoW's ETH-flow contract, carrying the xDAI as its value. It
    is a market order for xHOPR paid to the node address. No quote is fetched, so
@@ -287,10 +287,10 @@ Everything is a transaction the node signs and Blokli relays, three in all:
 2. `transferAndCall` of the xHOPR to the HOPR wrapper, which returns wxHOPR.
 3. `transfer` of that wxHOPR to the Safe.
 
-An attempt swaps only when the node holds at least `BuyConfig::swap_above`
-(1 xDAI by default), and sells everything above `BuyConfig::keep` and the gas
-of the three transactions. `keep` defaults to `DEFAULT_GAS_TARGET`, the 0.01
-xDAI a refuel tops the node up to, so the two never work against each other; an
+An attempt swaps only when the node holds at least `BuyConfig::swap_above` (1
+xDAI by default), and sells everything above `BuyConfig::keep` and the gas of
+the three transactions. `keep` defaults to `DEFAULT_GAS_TARGET`, the 0.01 xDAI a
+refuel tops the node up to, so the two never work against each other; an
 embedder that changes `RefuelConfig::target` sets `keep` to match.
 
 One call runs until the wxHOPR is in the Safe or the order expires
@@ -301,8 +301,8 @@ its xDAI taken back with `invalidateOrder`, and the attempt ends in
 
 What an embedder has to know:
 
-- The transactions use the node key's nonce, so run an attempt while the node
-  is not sending its own. Like `refuel`, it needs no running node.
+- The transactions use the node key's nonce, so run an attempt while the node is
+  not sending its own. Like `refuel`, it needs no running node.
 - Blokli only relays these calls from the release that allows CoW's ETH-flow
   contract and xHOPR `transferAndCall`; an older one refuses the first
   transaction, before anything is spent.
@@ -311,8 +311,8 @@ What an embedder has to know:
   the node between the wrap and the transfer is not, and shows in
   `NodeBalances::node_wxhopr`.
 - An attempt interrupted while it waited leaves an order behind. CoW refunds
-  most expired orders by itself, but not one its orderbook could not price.
-  Each placed order is logged; `cowswap::reclaim` takes it and returns the xDAI.
+  most expired orders by itself, but not one its orderbook could not price. Each
+  placed order is logged; `cowswap::reclaim` takes it and returns the xDAI.
 
 ### Feature flags
 
