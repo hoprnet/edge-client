@@ -37,20 +37,17 @@ pub(crate) fn max_fee_per_gas(info: &ChainInfo) -> u128 {
     resolve_max_fee_per_gas(info.max_fee_per_gas.as_deref(), info.gas_price.as_deref())
 }
 
-fn priority_fee_per_gas(info: &ChainInfo, max_fee: u128) -> u128 {
-    info.max_priority_fee_per_gas
-        .as_deref()
-        .and_then(|raw| raw.parse().ok())
-        .unwrap_or(DEFAULT_PRIORITY_FEE)
-        .min(max_fee)
-}
-
 /// Sends `call` from the node address and returns its hash once Blokli reports it confirmed.
 pub(crate) async fn send<C>(client: &C, key: &ChainKeypair, call: Call) -> Result<String, Error>
 where
     C: BlokliQueryClient + BlokliTransactionClient + Sync,
 {
     let blokli = |err| Error::Blokli(Box::new(EdgliError::from(err)));
+    let failed = |hash, status| Error::TxFailed {
+        what: call.what,
+        hash,
+        status,
+    };
     let sender = evm(key.public().to_address()).into_array();
     // Read per send: the wait for a fill outlives any fee or nonce read before it.
     let (nonce, info) = futures::try_join!(
@@ -59,10 +56,14 @@ where
     )
     .map_err(blokli)?;
     let max_fee = max_fee_per_gas(&info);
+    let priority_fee = info
+        .max_priority_fee_per_gas
+        .as_deref()
+        .and_then(|raw| raw.parse::<u128>().ok());
     let gas = GasEstimation {
         gas_limit: call.gas_limit,
         max_fee_per_gas: max_fee,
-        max_priority_fee_per_gas: priority_fee_per_gas(&info, max_fee),
+        max_priority_fee_per_gas: priority_fee.unwrap_or(DEFAULT_PRIORITY_FEE).min(max_fee),
     };
     let raw = TransactionRequest::default()
         .to(call.to)
@@ -88,23 +89,13 @@ where
                 TransactionStatus::Pending
                 | TransactionStatus::Submitted
                 | TransactionStatus::Unknown => {}
-                failed => {
-                    return Err(Error::TxFailed {
-                        what: call.what,
-                        hash: tx.transaction_hash.0,
-                        status: format!("{failed:?}"),
-                    });
-                }
+                status => return Err(failed(tx.transaction_hash.0, format!("{status:?}"))),
             },
             // The transaction is out already; one failed look must not abandon it.
             Err(err) => tracing::warn!(%err, what = call.what, "transaction status poll failed"),
         }
         if time::Instant::now() > deadline {
-            return Err(Error::TxFailed {
-                what: call.what,
-                hash: id,
-                status: "unconfirmed".into(),
-            });
+            return Err(failed(id, "unconfirmed".into()));
         }
         time::sleep(STATUS_POLL).await;
     }

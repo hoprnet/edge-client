@@ -1,7 +1,5 @@
-//! Buys wxHOPR for the Safe with the node's own xDAI: a CoW ETH-flow order, a wrap and a transfer, each a node
-//! transaction relayed by Blokli. CoW's orderbook is never contacted, so nothing is quoted and no hook can ride along.
+//! Buys wxHOPR for the Safe with node xDAI: a CoW ETH-flow order, a wrap and a transfer, each relayed by Blokli.
 
-use std::fmt::{self, Display};
 use std::time::Duration;
 
 use hopr_chain_connector::blokli_client::BlokliClient;
@@ -43,8 +41,7 @@ const CREDIT_READ_GAP: Duration = Duration::from_secs(2);
 pub struct BuyConfig {
     /// Node xDAI at or above which an attempt swaps; below it does nothing.
     pub swap_above: XDaiBalance,
-    /// xDAI left on the node afterwards. Defaults to [`DEFAULT_GAS_TARGET`], what a refuel tops the node up
-    /// to; an embedder that changes [`super::RefuelConfig::target`] sets this to the same value.
+    /// xDAI left on the node afterwards; keep it equal to [`super::RefuelConfig::target`], as the default is.
     pub keep: XDaiBalance,
     /// How long the order may fill; an unfilled one has its xDAI reclaimed after that.
     pub order_validity: Duration,
@@ -73,50 +70,16 @@ pub struct PlacedOrder {
     pub valid_to: u32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, strum::Display)]
 pub enum BuyOutcome {
     /// wxHOPR wei moved into the Safe.
+    #[strum(to_string = "Filled({bought})")]
     Filled { bought: U256 },
     /// The node holds less xDAI than [`BuyConfig::swap_above`].
     NothingToSwap,
 }
 
-impl Display for BuyOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            BuyOutcome::Filled { bought } => write!(f, "Filled({bought})"),
-            BuyOutcome::NothingToSwap => write!(f, "NothingToSwap"),
-        }
-    }
-}
-
 /// One purchase attempt: sells the node's xDAI above `cfg.keep` for xHOPR, wraps it and moves the wxHOPR to `safe`.
-///
-/// `chain_key` is the node's key; it pays, sends all three transactions and receives the xHOPR. No price is
-/// set: the order is a market order, bounded only by CoW's solver competition. The call returns once the
-/// wxHOPR is in the Safe or the order expired, and it must not overlap with the node's own transactions,
-/// which draw on the same nonce.
-///
-/// xHOPR found on the node is what an interrupted attempt bought: it is wrapped and moved instead of a new order.
-///
-/// ```no_run
-/// # async fn example() -> anyhow::Result<()> {
-/// use edgli::cowswap::{self, BuyConfig, BuyOutcome};
-/// use edgli::hopr_lib::api::types::primitive::prelude::Address;
-/// use edgli::hopr_lib::builder::Keypair;
-/// use edgli::{BlokliEndpoint, ChainKeypair};
-///
-/// let endpoint = BlokliEndpoint::new("https://blokli.example.com".parse()?);
-/// let chain_key = ChainKeypair::random();
-/// let safe = Address::default();
-/// match cowswap::buy_wxhopr(&endpoint, &chain_key, safe, &BuyConfig::default()).await {
-///     Ok(BuyOutcome::Filled { bought }) => println!("safe received {bought} wei of wxHOPR"),
-///     Ok(BuyOutcome::NothingToSwap) => {}
-///     Err(error) => { /* try again after a cooldown */ }
-/// }
-/// # Ok(())
-/// # }
-/// ```
 pub async fn buy_wxhopr(
     blokli_endpoint: &BlokliEndpoint,
     chain_key: &ChainKeypair,
@@ -164,18 +127,13 @@ pub async fn buy_wxhopr(
     Ok(BuyOutcome::Filled { bought })
 }
 
-/// Takes back the xDAI of an order that did not fill; the node key may do so before it expires too.
-///
-/// [`buy_wxhopr`] does this itself when it sees the order expire. This is for an attempt that was interrupted
-/// while it waited: CoW refunds most expired orders on its own, but not one its orderbook could not price.
+/// Takes back the xDAI of an unfilled order, for an attempt interrupted before [`buy_wxhopr`] could do so itself.
 pub async fn reclaim(
     blokli_endpoint: &BlokliEndpoint,
     chain_key: &ChainKeypair,
     order: &PlacedOrder,
 ) -> Result<(), Error> {
-    invalidate(&blokli_endpoint.build_client(), chain_key, order)
-        .await
-        .map(drop)
+    invalidate(&blokli_endpoint.build_client(), chain_key, order).await
 }
 
 /// Everything above `keep`, less the gas of the three transactions so that the node ends at `keep`.
@@ -262,7 +220,7 @@ async fn invalidate(
     client: &BlokliClient,
     key: &ChainKeypair,
     placed: &PlacedOrder,
-) -> Result<String, Error> {
+) -> Result<(), Error> {
     let eoa = evm(key.public().to_address());
     let order = ethflow::order(eoa, placed.sell, placed.valid_to);
     let call = Call {
@@ -272,7 +230,7 @@ async fn invalidate(
         data: invalidateOrderCall { order }.abi_encode(),
         gas_limit: INVALIDATE_GAS,
     };
-    tx::send(client, key, call).await
+    tx::send(client, key, call).await.map(drop)
 }
 
 /// Wraps all the node's xHOPR; the wrapper pays wxHOPR back to whoever `transferAndCall`s it.

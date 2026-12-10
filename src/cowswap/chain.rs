@@ -1,7 +1,6 @@
 //! Blokli reads: deployment and signer checks, balances and the Safe nonce. Nothing here signs or sends.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::str::FromStr;
 
 use backon::Retryable;
