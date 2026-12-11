@@ -275,6 +275,45 @@ addresses, and Blokli's chain id and token addresses are checked against them
 before anything is signed. So is the Safe: one the node key does not own, or one
 that needs more than one signature, is refused for good.
 
+### Buying wxHOPR with xDAI
+
+`cowswap::buy_wxhopr` goes the other way: a node that was funded with xDAI alone
+turns it into wxHOPR in its Safe. CoW's orderbook is never contacted. Everything
+is a transaction the node signs and Blokli relays, three in all:
+
+1. `createOrder` on CoW's ETH-flow contract, carrying the xDAI as its value. It
+   is a market order for xHOPR paid to the node address. No quote is fetched, so
+   no price limit is set, and it is CoW's solver competition that prices it.
+2. `transferAndCall` of the xHOPR to the HOPR wrapper, which returns wxHOPR.
+3. `transfer` of that wxHOPR to the Safe.
+
+An attempt swaps only when the node holds at least `BuyConfig::swap_above` (1
+xDAI by default), and sells everything above `BuyConfig::keep` and the gas of
+the three transactions. `keep` defaults to `DEFAULT_GAS_TARGET`, the 0.01 xDAI a
+refuel tops the node up to, so the two never work against each other; an
+embedder that changes `RefuelConfig::target` sets `keep` to match.
+
+One call runs until the wxHOPR is in the Safe or the order expires
+(`order_validity`, 30 minutes by default). Blokli cannot read the order, so a
+fill is seen as xHOPR arriving on the node. An order that expires unfilled has
+its xDAI taken back with `invalidateOrder`, and the attempt ends in
+`Error::Unfilled`.
+
+What an embedder has to know:
+
+- The transactions use the node key's nonce, so run an attempt while the node is
+  not sending its own. Like `refuel`, it needs no running node.
+- Blokli only relays these calls from the release that allows CoW's ETH-flow
+  contract and xHOPR `transferAndCall`; an older one refuses the first
+  transaction, before anything is spent.
+- An attempt interrupted after a fill is picked up by the next: xHOPR found on
+  the node is wrapped and moved instead of placing a new order. wxHOPR left on
+  the node between the wrap and the transfer is not, and shows in
+  `NodeBalances::node_wxhopr`.
+- An attempt interrupted while it waited leaves an order behind. CoW refunds
+  most expired orders by itself, but not one its orderbook could not price. Each
+  placed order is logged; `cowswap::reclaim` takes it and returns the xDAI.
+
 ### Feature flags
 
 | flag            | default | effect                                                    |
@@ -284,7 +323,7 @@ that needs more than one signature, is refused for good.
 | `pix`           |   yes   | Entry-side PIX; umbrella, selects no pool on its own      |
 | `pix-test`      |   no    | PIX with the secp256k1 pool — tests and demos (see above) |
 | `pix-curvy`     |   yes   | PIX with the Baby JubJub (Curvy) pool (see above)         |
-| `cowswap`       |   no    | Gasless xDAI refuel through CoW Protocol (see above)      |
+| `cowswap`       |   no    | xDAI refuel and wxHOPR purchase through CoW (see above)   |
 | `telemetry`     |   no    | OpenTelemetry OTLP export                                 |
 | `testing`       |   no    | Test-only helpers from `hopr-lib`                         |
 | `prof`          |   no    | `tokio-console` subscriber (needs `--cfg tokio_unstable`) |
@@ -300,7 +339,7 @@ Unit tests (lib `#[cfg(test)]` modules + the `tests/` binaries):
 ```bash
 nix develop -c cargo nextest run
 
-# the refuel is opt-in
+# the refuel and the wxHOPR purchase are opt-in
 nix develop -c cargo nextest run --features cowswap
 nix develop -c cargo test --doc --features cowswap
 
@@ -310,6 +349,10 @@ nix develop -c cargo nextest run --no-default-features --features runtime-tokio,
 # the refuel's live checks, skipped by default: they read a real Blokli and ask CoW's
 # orderbook for a quote, and place no order
 HOPR_EDGE_BLOKLI_URL=https://blokli.example.com nix develop -c cargo nextest run --features cowswap --run-ignored ignored-only cowswap
+
+# the purchase's live check spends xDAI: it also wants a key (hex, no 0x) holding at least 0.02 xDAI and the Safe to pay
+HOPR_EDGE_BLOKLI_URL=https://blokli.example.com HOPR_EDGE_BUY_KEY=... HOPR_EDGE_BUY_SAFE=0x... \
+  nix develop -c cargo nextest run --features cowswap --run-ignored ignored-only a_live_purchase
 ```
 
 Full check suite (clippy, rustdoc, licenses, tests) via Nix:
