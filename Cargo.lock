@@ -2316,9 +2316,9 @@ dependencies = [
 
 [[package]]
 name = "blokli-client"
-version = "0.38.1"
+version = "0.38.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8cfcc781081aec5a39862d898704b5876ba28114fb01e8c61650fca413f8fda"
+checksum = "e6ed6653889d2898c9c9367176dc1ee5641d58353c8fbf1b11a9180c66802ea5"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -3710,7 +3710,7 @@ dependencies = [
  "console-subscriber",
  "cynic",
  "futures",
- "hopr-chain-connector 0.37.0",
+ "hopr-chain-connector 0.37.1",
  "hopr-ct-full-network",
  "hopr-lib",
  "hopr-network-graph",
@@ -4754,9 +4754,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-api"
-version = "6.2.0"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e52ead83eefb810d0de559826624a4ce0b391d971f1de0dcfa7b4a875ccab02b"
+checksum = "09a7865571bd951fada671fea44d2ceb3a96860f84e7fc9f554236c61efb9cc5"
 dependencies = [
  "async-trait",
  "atomic_enum",
@@ -4826,9 +4826,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-chain-connector"
-version = "0.37.0"
+version = "0.37.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fccff497e6298f42339c755d7351b2c2ab7d7d41eed387f5ef2a44a027cab61"
+checksum = "9e850420288b89e236f1f35c1e9ec2d4fda9ed2db77395236e7a6296bdcbf39c"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5079,9 +5079,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-strategy"
-version = "12.0.0"
+version = "12.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7572a83ddd410462f1ff746e63ec545d569816025acfcf13715518a4ca8617b9"
+checksum = "69d10ce668d116e34b4826a5b6d72c566019759e270737f5a7dfc6aed00b391a"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5103,7 +5103,7 @@ dependencies = [
  "futures-time",
  "hopr-api",
  "hopr-chain-connector 0.36.2",
- "hopr-utilities 0.21.0",
+ "hopr-utilities 0.22.0",
  "humantime-serde",
  "lazy_static",
  "moka",
@@ -5494,6 +5494,30 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "hopr-utilities"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bee9a305835497fdf42dedb4df3cc344cd2b9125b64da90326e50466891b216"
+dependencies = [
+ "anyhow",
+ "async-broadcast",
+ "async-trait",
+ "auto_impl",
+ "blokli-client",
+ "const-hex",
+ "dashmap",
+ "futures",
+ "futures-time",
+ "hopr-api",
+ "hopr-types 6.0.1",
+ "indexmap 2.14.2",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
