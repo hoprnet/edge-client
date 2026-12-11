@@ -121,7 +121,7 @@ pub trait IncentiveOperations: Send + Sync {
     /// Look up an existing Safe/module deployment for this key-pair.
     async fn retrieve_safe(&self) -> Result<Option<SafeModuleDeploymentResult>>;
 
-    /// Deploy a new Safe and module, funding it with `token_amount` WxHOPR.
+    /// Deploy a new Safe and module, funding it with `token_amount` WxHOPR, which may be zero.
     async fn deploy_safe(&self, token_amount: HoprBalance) -> Result<SafeModuleDeploymentResult>;
 
     /// Fetch current on-chain ticket pricing parameters.
@@ -139,6 +139,9 @@ pub trait IncentiveOperations: Send + Sync {
 
     /// Fetch the WxHOPR and xDAI balances for this key-pair.
     async fn balances(&self) -> Result<(HoprBalance, XDaiBalance)>;
+
+    /// Fetch the WxHOPR `address` holds, e.g. a Safe whose node does not run yet.
+    async fn wxhopr_balance(&self, address: Address) -> Result<HoprBalance>;
 
     /// Withdraw `amount` WxHOPR tokens from the node wallet to the given `safe_address`.
     async fn withdraw_wxhopr(&self, safe_address: Address, amount: HoprBalance) -> Result<()>;
@@ -276,6 +279,10 @@ where
         let xdai: XDaiBalance = ChainValues::balance(&self.connector, me).await?;
         Ok((hopr, xdai))
     }
+
+    pub async fn wxhopr_balance(&self, address: Address) -> Result<HoprBalance> {
+        Ok(ChainValues::balance(&self.connector, address).await?)
+    }
 }
 
 #[async_trait::async_trait]
@@ -310,6 +317,10 @@ where
 
     async fn balances(&self) -> Result<(HoprBalance, XDaiBalance)> {
         SafelessInteractor::balances(self).await
+    }
+
+    async fn wxhopr_balance(&self, address: Address) -> Result<HoprBalance> {
+        SafelessInteractor::wxhopr_balance(self, address).await
     }
 
     async fn withdraw_wxhopr(&self, safe_address: Address, amount: HoprBalance) -> Result<()> {
@@ -419,6 +430,27 @@ mod tests {
             .withdraw_wxhopr(recipient, HoprBalance::new_base(10))
             .await?;
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wxhopr_balance_reads_another_address() -> anyhow::Result<()> {
+        let chain_key = ChainKeypair::random();
+        let me = chain_key.public().to_address();
+        let safe: Address = [0x22u8; 20].into();
+
+        let client = build_test_client(me, HoprBalance::new_base(1000), safe);
+        let interactor = SafelessInteractor::new_with_client(client, &chain_key, None).await?;
+        assert_eq!(interactor.wxhopr_balance(safe).await?, HoprBalance::zero());
+
+        interactor
+            .withdraw_wxhopr(safe, HoprBalance::new_base(10))
+            .await?;
+
+        assert_eq!(
+            interactor.wxhopr_balance(safe).await?,
+            HoprBalance::new_base(10)
+        );
         Ok(())
     }
 
