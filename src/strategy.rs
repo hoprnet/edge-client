@@ -1462,7 +1462,10 @@ mod tests {
     #[test]
     fn default_strategy_cfg_keeps_the_safe_allowance_topped_up() {
         let cfg = default_strategy_cfg(&IncentiveConfiguration::default()).unwrap();
-        assert!(matches!(cfg.strategies[0], EdgeStrategyKind::ChannelLifecycle(_)));
+        assert!(matches!(
+            cfg.strategies[0],
+            EdgeStrategyKind::ChannelLifecycle(_)
+        ));
         assert!(
             cfg.strategies.iter().any(|s| matches!(
                 s,
