@@ -107,6 +107,19 @@ pub(crate) fn blokli_answer(query: &str, native: &str, wxhopr: &str) -> String {
     json!({ "data": data }).to_string()
 }
 
+/// Blokli's view of a transaction it relayed, as both the send mutation and the status query return it.
+pub(crate) fn transaction_answer(field: &str, id: usize, status: &str) -> String {
+    let transaction = json!({
+        "__typename": "Transaction",
+        "id": id.to_string(),
+        "status": status,
+        "submittedAt": "2026-01-01T00:00:00Z",
+        "transactionHash": format!("0x{id:064x}"),
+        "safeExecution": null,
+    });
+    json!({ "data": { field: transaction } }).to_string()
+}
+
 /// Blokli's record of a Safe with these owners.
 pub(crate) fn safe_answer(owners: &[String], threshold: Option<&str>) -> String {
     let safe = json!({
