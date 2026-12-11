@@ -51,6 +51,11 @@ const PIX_POOL: &str = "non-anonymous-secp256k1";
 #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
 const PIX_POOL: &str = "curvy";
 
+/// How often the auto-approval strategy re-reads the Safe allowance besides reacting to its updates;
+/// the same default hoprd uses for its strategies.
+#[cfg(feature = "blokli")]
+const AUTO_APPROVAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The chain connector this client talks to Blokli with.
 pub type EdgeChainConnector = hopr_chain_connector::HoprBlockchainSafeInMemoryConnector<
     hopr_chain_connector::blokli_client::BlokliClient,
@@ -668,6 +673,7 @@ impl Edgli {
         #[cfg(feature = "pix")]
         use hopr_strategy::pix::strategy::PixStrategy;
         use hopr_strategy::{
+            auto_approval::AutoApprovalStrategy,
             channel_lifecycle::ChannelLifecycleStrategy,
             strategy::{MultiStrategy, Strategy},
         };
@@ -684,6 +690,7 @@ impl Edgli {
             Box<dyn Strategy + Send>,
             hopr_strategy::channel_lifecycle::ChannelLifecycleConfig,
         )> = None;
+        let mut auto_approval_enabled = false;
         #[cfg(feature = "pix")]
         let mut pix_enabled = false;
         #[cfg(feature = "pix-curvy")]
@@ -716,6 +723,21 @@ impl Edgli {
                         .build(Arc::clone(&policy_node))?;
                     lifecycle = Some((built, *sub_cfg));
                     None
+                }
+                EdgeStrategyKind::AutoApproval(sub_cfg) => {
+                    // Two would race each other's approvals on the same Safe.
+                    if auto_approval_enabled {
+                        return Err(EdgliError::ConfigError(
+                            "reactor supports a single auto-approval strategy".into(),
+                        ));
+                    }
+                    auto_approval_enabled = true;
+                    // On the node itself, not `policy_node`: approving the allowance moves no wxHOPR,
+                    // so the PIX reserve and lifecycle modes do not apply to it.
+                    Some(
+                        AutoApprovalStrategy::new(sub_cfg, AUTO_APPROVAL_INTERVAL)
+                            .build(Arc::clone(&node))?,
+                    )
                 }
                 #[cfg(feature = "pix")]
                 EdgeStrategyKind::Pix(sub_cfg) => {
