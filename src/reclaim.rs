@@ -22,7 +22,8 @@ use crate::client::StrategyStateHandle;
 pub(crate) enum LifecycleMode {
     #[default]
     Normal,
-    /// Close channels, worst-ranked first, until `keep` remain; lasts until their stake is in the Safe.
+    /// Close channels, worst-ranked first, until `keep` remain; lasts until the Safe holds a
+    /// top-up, or nothing is closing and nothing is left to close.
     #[cfg_attr(
         not(feature = "pix-curvy"),
         allow(dead_code, reason = "only a Curvy PIX pool reclaims channels")
@@ -35,7 +36,7 @@ const RECLAIM_FINALIZE_AFTER: Duration = Duration::from_secs(30);
 
 /// `base` for [`LifecycleMode::Normal`]; for [`LifecycleMode::Reclaim`], `base` with every channel
 /// marked drained, the population pinned to `keep`, no startup close guard, a selector that
-/// ranks its closes and closures finalized [`RECLAIM_FINALIZE_AFTER`] their notice.
+/// ranks its closes and closures finalized [`RECLAIM_FINALIZE_AFTER`] after their notice.
 pub(crate) fn lifecycle_config(
     base: &ChannelLifecycleConfig,
     mode: LifecycleMode,
@@ -105,13 +106,8 @@ pub(crate) fn next_mode(
     if view.safe >= top_up {
         return LifecycleMode::Normal;
     }
-    let covered = view.safe + view.closing;
-    let need = if covered < top_up {
-        top_up - covered
-    } else {
-        HoprBalance::zero()
-    };
-    let keep = channels_to_keep(&view.open, need);
+    // `-` saturates.
+    let keep = channels_to_keep(&view.open, top_up - (view.safe + view.closing));
     let keep = match current {
         // Only ever down: a rebuild mid-round would restart the closes it already chose.
         LifecycleMode::Reclaim { keep: kept } => kept.min(keep),
