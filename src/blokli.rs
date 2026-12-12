@@ -122,6 +122,7 @@ pub trait IncentiveOperations: Send + Sync {
     async fn retrieve_safe(&self) -> Result<Option<SafeModuleDeploymentResult>>;
 
     /// Deploy a new Safe and module, funding it with `token_amount` WxHOPR, which may be zero.
+    /// If a Safe already exists for this key-pair, returns it without funding it.
     async fn deploy_safe(&self, token_amount: HoprBalance) -> Result<SafeModuleDeploymentResult>;
 
     /// Fetch current on-chain ticket pricing parameters.
