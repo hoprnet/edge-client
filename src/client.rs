@@ -825,13 +825,9 @@ impl Edgli {
         let mut multi_strategy = MultiStrategy::new(strategies);
 
         #[cfg(feature = "pix-curvy")]
-        let safe_policy = pix_float.clone().zip(pix_funding).map(|(float, policy)| {
+        let safe_policy = pix_funding.map(|policy| {
             let node = Arc::clone(&node);
             crate::safe_policy::run_safe_policy(
-                move || {
-                    let float = float.clone();
-                    async move { float.available_balance().await }
-                },
                 move || {
                     let node = Arc::clone(&node);
                     async move {
@@ -842,7 +838,7 @@ impl Edgli {
                         .await
                     }
                 },
-                policy,
+                policy.top_up,
                 safe_reserve.clone(),
                 lifecycle_mode,
             )

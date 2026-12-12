@@ -2,7 +2,8 @@
 //!
 //! The reactor rebuilds the channel-lifecycle strategy with a [`lifecycle_config`] for the current
 //! [`LifecycleMode`]. In [`LifecycleMode::Reclaim`] that config retires every channel down to
-//! `keep`, so the unchanged strategy closes its own worst-ranked channels and finalizes them.
+//! `keep`, so the unchanged strategy closes its own worst-ranked channels and finalizes them
+//! right after the closure notice.
 
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use crate::client::StrategyStateHandle;
 pub(crate) enum LifecycleMode {
     #[default]
     Normal,
-    /// Close channels, worst-ranked first, until `keep` remain.
+    /// Close channels, worst-ranked first, until `keep` remain; lasts until their stake is in the Safe.
     #[cfg_attr(
         not(feature = "pix-curvy"),
         allow(dead_code, reason = "only a Curvy PIX pool reclaims channels")
@@ -29,9 +30,12 @@ pub(crate) enum LifecycleMode {
     Reclaim { keep: usize },
 }
 
+/// A finalize sent before the chain's clock passes the closure notice reverts.
+const RECLAIM_FINALIZE_AFTER: Duration = Duration::from_secs(30);
+
 /// `base` for [`LifecycleMode::Normal`]; for [`LifecycleMode::Reclaim`], `base` with every channel
-/// marked drained, the population pinned to `keep`, no startup close guard and a selector that
-/// ranks its closes.
+/// marked drained, the population pinned to `keep`, no startup close guard, a selector that
+/// ranks its closes and closures finalized [`RECLAIM_FINALIZE_AFTER`] their notice.
 pub(crate) fn lifecycle_config(
     base: &ChannelLifecycleConfig,
     mode: LifecycleMode,
@@ -51,6 +55,8 @@ pub(crate) fn lifecycle_config(
             startup_observation_period: Duration::ZERO,
             startup_close_grace_period: Duration::ZERO,
         };
+        // The default waits a whole closure cycle more, longer than a PIX pool lasts.
+        cfg.finalizer.max_closure_overdue = RECLAIM_FINALIZE_AFTER;
     }
     cfg
 }
@@ -85,30 +91,36 @@ pub(crate) fn channels_to_keep(open: &[HoprBalance], need: HoprBalance) -> usize
     open.len().saturating_sub(closed).max(1)
 }
 
-/// The mode while the PIX pool is low, with `reserved` of the Safe claimed for its refill.
+/// The mode for a Safe that has to hold `top_up` for the next PIX pool refill.
 ///
-/// Reclaims once the Safe and stake already closing fall short of `reserved`, closing enough for a
-/// whole `top_up` so one round covers the refill. Back to normal once they cover it.
+/// Reclaims while the Safe is short of it: closes enough channels to cover it together with the
+/// stake already closing, then waits for that stake. Normal once the Safe holds a top-up or nothing
+/// is closing and nothing is left to close.
 #[cfg(feature = "pix-curvy")]
 pub(crate) fn next_mode(
     current: LifecycleMode,
-    reserved: HoprBalance,
     top_up: HoprBalance,
     view: &SafeView,
 ) -> LifecycleMode {
+    if view.safe >= top_up {
+        return LifecycleMode::Normal;
+    }
     let covered = view.safe + view.closing;
-    let keep = || channels_to_keep(&view.open, top_up - covered);
-    match current {
-        LifecycleMode::Normal if covered >= reserved => LifecycleMode::Normal,
-        LifecycleMode::Normal => match keep() {
-            keep if keep < view.open.len() => LifecycleMode::Reclaim { keep },
-            _ => LifecycleMode::Normal,
-        },
-        LifecycleMode::Reclaim { .. } if covered >= top_up => LifecycleMode::Normal,
+    let need = if covered < top_up {
+        top_up - covered
+    } else {
+        HoprBalance::zero()
+    };
+    let keep = channels_to_keep(&view.open, need);
+    let keep = match current {
         // Only ever down: a rebuild mid-round would restart the closes it already chose.
-        LifecycleMode::Reclaim { keep: kept } => LifecycleMode::Reclaim {
-            keep: kept.min(keep()),
-        },
+        LifecycleMode::Reclaim { keep: kept } => kept.min(keep),
+        LifecycleMode::Normal => keep,
+    };
+    if keep < view.open.len() || !view.closing.is_zero() {
+        LifecycleMode::Reclaim { keep }
+    } else {
+        LifecycleMode::Normal
     }
 }
 
@@ -232,13 +244,8 @@ mod tests {
 
     #[cfg(feature = "pix-curvy")]
     #[test]
-    fn a_safe_covering_the_reserve_closes_nothing() {
-        let mode = next_mode(
-            LifecycleMode::Normal,
-            wxhopr(18),
-            wxhopr(35),
-            &view(10, &[5, 9, 12], 8),
-        );
+    fn a_safe_holding_a_top_up_closes_nothing() {
+        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &view(35, &[5, 9, 12], 0));
         assert_eq!(mode, LifecycleMode::Normal);
     }
 
@@ -248,7 +255,6 @@ mod tests {
         // Needs 35 − 10 = 25: the smallest three (5 + 9 + 12) cover it, so one channel stays.
         let mode = next_mode(
             LifecycleMode::Normal,
-            wxhopr(18),
             wxhopr(35),
             &view(10, &[5, 9, 12, 30], 0),
         );
@@ -257,7 +263,6 @@ mod tests {
         // Needs 35 − 30 = 5: the smallest channel covers it.
         let mode = next_mode(
             LifecycleMode::Normal,
-            wxhopr(32),
             wxhopr(35),
             &view(30, &[5, 9, 12, 30], 0),
         );
@@ -266,13 +271,20 @@ mod tests {
 
     #[cfg(feature = "pix-curvy")]
     #[test]
-    fn a_single_channel_is_never_reclaimed() {
+    fn stake_already_closing_counts_toward_the_top_up() {
+        // Needs 35 − 10 − 20 = 5.
         let mode = next_mode(
             LifecycleMode::Normal,
             wxhopr(35),
-            wxhopr(35),
-            &view(0, &[50], 0),
+            &view(10, &[5, 9, 12, 30], 20),
         );
+        assert_eq!(mode, LifecycleMode::Reclaim { keep: 3 });
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_single_channel_is_never_reclaimed() {
+        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &view(0, &[50], 0));
         assert_eq!(mode, LifecycleMode::Normal);
     }
 
@@ -282,7 +294,6 @@ mod tests {
         // Recomputed alone, the rest would keep two of these three.
         let mode = next_mode(
             LifecycleMode::Reclaim { keep: 1 },
-            wxhopr(30),
             wxhopr(35),
             &view(5, &[20, 30, 40], 14),
         );
@@ -291,12 +302,47 @@ mod tests {
 
     #[cfg(feature = "pix-curvy")]
     #[test]
-    fn reclaiming_ends_once_closing_stake_covers_a_top_up() {
-        let mode = next_mode(
-            LifecycleMode::Reclaim { keep: 2 },
-            wxhopr(30),
+    fn a_round_keeps_closing_while_its_stake_is_short_of_a_top_up() {
+        let round = next_mode(
+            LifecycleMode::Normal,
             wxhopr(35),
-            &view(10, &[20, 30], 25),
+            &view(8, &[10, 15, 15, 15, 15, 15], 0),
+        );
+        assert_eq!(round, LifecycleMode::Reclaim { keep: 3 });
+
+        // Two closes are out, 8 + 25 is still short: the third is still owed.
+        let mode = next_mode(round, wxhopr(35), &view(8, &[15, 15, 15, 15], 25));
+        assert_eq!(mode, LifecycleMode::Reclaim { keep: 3 });
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn reclaiming_lasts_until_the_stake_is_in_the_safe() {
+        let reclaiming = LifecycleMode::Reclaim { keep: 2 };
+        let mode = next_mode(reclaiming, wxhopr(35), &view(10, &[20, 30], 25));
+        assert_eq!(
+            mode, reclaiming,
+            "closing stake covers it, but is not in yet"
+        );
+
+        let mode = next_mode(reclaiming, wxhopr(35), &view(35, &[20, 30], 0));
+        assert_eq!(mode, LifecycleMode::Normal);
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn stake_closing_into_a_short_safe_is_reclaimed_after_a_restart() {
+        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &view(5, &[20, 30], 30));
+        assert_eq!(mode, LifecycleMode::Reclaim { keep: 2 });
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn reclaiming_ends_with_nothing_closing_and_nothing_left_to_close() {
+        let mode = next_mode(
+            LifecycleMode::Reclaim { keep: 1 },
+            wxhopr(35),
+            &view(5, &[50], 0),
         );
         assert_eq!(mode, LifecycleMode::Normal);
     }
@@ -308,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reclaim_config_changes_only_drain_population_restart_and_selector() {
+    fn the_reclaim_config_changes_only_drain_population_restart_selector_and_finalize_delay() {
         let base = ChannelLifecycleConfig::default();
         let reclaim = lifecycle_config(&base, LifecycleMode::Reclaim { keep: 3 });
 
@@ -321,12 +367,17 @@ mod tests {
         assert_eq!(reclaim.restart.startup_observation_period, Duration::ZERO);
         assert_eq!(reclaim.restart.startup_close_grace_period, Duration::ZERO);
         assert_eq!(reclaim.selector, SelectorProfile::Balanced);
+        assert_eq!(
+            reclaim.finalizer.max_closure_overdue,
+            RECLAIM_FINALIZE_AFTER
+        );
 
         let mut restored = reclaim.clone();
         restored.closure.close_when_drained_below = base.closure.close_when_drained_below;
         restored.population = base.population.clone();
         restored.restart = base.restart.clone();
         restored.selector = base.selector.clone();
+        restored.finalizer = base.finalizer.clone();
         assert_eq!(restored, base);
     }
 
@@ -399,10 +450,11 @@ mod tests {
         >,
     >;
 
-    /// A node with a registered Safe of 1000 wxHOPR and an open channel of `stake` to each peer.
+    /// A node with a registered Safe of 1000 wxHOPR and a `status` channel of `stake` to each peer.
     async fn node_with_channels(
         peers: &[hopr_lib::api::types::primitive::prelude::Address],
         stake: HoprBalance,
+        status: hopr_lib::api::types::internal::channels::ChannelStatus,
     ) -> anyhow::Result<(
         Arc<TestConnector>,
         hopr_lib::api::types::primitive::prelude::Address,
@@ -412,7 +464,6 @@ mod tests {
         };
         use hopr_lib::api::chain::ChannelEntry;
         use hopr_lib::api::types::crypto::prelude::{ChainKeypair, Keypair};
-        use hopr_lib::api::types::internal::channels::ChannelStatus;
         use hopr_lib::api::types::primitive::prelude::{Address, XDaiBalance};
 
         let key = ChainKeypair::random();
@@ -424,7 +475,7 @@ mod tests {
                     .between(me, *peer)
                     .amount(stake.amount())
                     .ticket_index(0)
-                    .status(ChannelStatus::Open)
+                    .status(status)
                     .epoch(0)
                     .build()
             })
@@ -449,13 +500,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_unchanged_strategy_closes_down_to_keep_and_funds_nothing() -> anyhow::Result<()> {
+        use hopr_lib::api::types::internal::channels::ChannelStatus;
         use hopr_lib::api::types::primitive::prelude::Address;
         use hopr_strategy::channel_lifecycle::ChannelLifecycleStrategy;
         use hopr_strategy::testing::LifecycleNode;
 
         let peers: Vec<Address> = (1..=5u8).map(|i| Address::from([i; 20])).collect();
         let stake = HoprBalance::new_base(1);
-        let (connector, _) = node_with_channels(&peers, stake).await?;
+        let (connector, _) = node_with_channels(&peers, stake, ChannelStatus::Open).await?;
 
         let base = ChannelLifecycleConfig {
             selector: SelectorProfile::LowLatency,
@@ -488,6 +540,49 @@ mod tests {
             balances.iter().all(|balance| *balance == stake),
             "the Safe held 1000 wxHOPR, yet no kept channel was topped up"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_reclaim_finalizes_right_after_the_closure_notice() -> anyhow::Result<()> {
+        use hopr_lib::api::types::internal::channels::ChannelStatus;
+        use hopr_lib::api::types::primitive::prelude::Address;
+        use hopr_strategy::channel_lifecycle::ChannelLifecycleStrategy;
+        use hopr_strategy::testing::LifecycleNode;
+
+        let peers = [Address::from([1; 20])];
+        let base = ChannelLifecycleConfig {
+            selector: SelectorProfile::LowLatency,
+            tick_interval: Duration::from_millis(100),
+            jitter: Duration::ZERO,
+            ..Default::default()
+        };
+        assert!(RECLAIM_FINALIZE_AFTER * 2 < base.finalizer.max_closure_overdue);
+        for (mode, finalized) in [
+            (LifecycleMode::Normal, false),
+            (LifecycleMode::Reclaim { keep: 1 }, true),
+        ] {
+            let notice_over = std::time::SystemTime::now() - RECLAIM_FINALIZE_AFTER * 2;
+            let (connector, _) = node_with_channels(
+                &peers,
+                HoprBalance::new_base(1),
+                ChannelStatus::PendingToClose(notice_over),
+            )
+            .await?;
+            let mut strategy = ChannelLifecycleStrategy::new(lifecycle_config(&base, mode))
+                .build(Arc::new(LifecycleNode::new(Arc::clone(&connector))))?;
+            let run = tokio::spawn(async move { strategy.run().await });
+
+            // A second is ten ticks: a strategy that finalizes this early has by then.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while outgoing(&*connector).await?.1 > 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            run.abort();
+
+            let (_, closing, _) = outgoing(&*connector).await?;
+            assert_eq!(closing == 0, finalized, "{mode:?}");
+        }
         Ok(())
     }
 
@@ -663,6 +758,7 @@ mod tests {
 
     #[tokio::test]
     async fn reclaiming_under_the_default_selector_keeps_the_best_relay() -> anyhow::Result<()> {
+        use hopr_lib::api::types::internal::channels::ChannelStatus;
         use hopr_lib::api::types::primitive::prelude::Address;
         use hopr_strategy::channel_lifecycle::ChannelLifecycleStrategy;
         use hopr_strategy::testing::{EmptyNetworkView, LifecycleNode, test_offchain_key};
@@ -670,7 +766,8 @@ mod tests {
         let peers: Vec<Address> = (1..=3u8).map(|i| Address::from([i; 20])).collect();
         // Whatever order the connector lists the channels in, one of these runs has the best first.
         for best in &peers {
-            let (connector, me) = node_with_channels(&peers, HoprBalance::new_base(1)).await?;
+            let (connector, me) =
+                node_with_channels(&peers, HoprBalance::new_base(1), ChannelStatus::Open).await?;
             let graph = probed::Graph {
                 identity: test_offchain_key(&me),
                 success_rates: peers
