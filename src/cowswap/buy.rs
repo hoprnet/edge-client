@@ -267,7 +267,15 @@ async fn give_up(
     let refunded = match chain::wallet(client, eoa).await {
         // A refund puts the node back within gas of where it started; half the sale tells that from no refund.
         Ok(wallet) => wallet.native.saturating_add(order.sell / U256::from(2)) >= native_before,
-        Err(err) => return err,
+        Err(err) => {
+            // Unknown is treated as not refunded: reclaiming a refunded order only fails.
+            tracing::warn!(
+                ?err,
+                ?order,
+                "could not check an expired cow order for a refund"
+            );
+            false
+        }
     };
     let reclaimed = refunded
         || invalidate(client, key, &order)
@@ -367,6 +375,8 @@ mod tests {
         fill: U256,
         status: &'static str,
         refuse: bool,
+        /// Fails the native balance read.
+        blind: bool,
         sent: Vec<Sent>,
     }
 
@@ -379,6 +389,7 @@ mod tests {
                 fill: U256::from(1234 * ONE),
                 status: "CONFIRMED",
                 refuse: false,
+                blind: false,
                 sent: Vec::new(),
             }
         }
@@ -427,6 +438,8 @@ mod tests {
                 stub::transaction_answer("sendTransactionAsync", self.sent.len(), "SUBMITTED")
             } else if body.contains("transaction(") {
                 stub::transaction_answer("transaction", self.sent.len(), self.status)
+            } else if body.contains("nativeBalance") && self.blind {
+                r#"{"errors":[{"message":"unavailable"}]}"#.into()
             } else if body.contains("nativeBalance") {
                 balance(self.native, "xDai")
                     .replace("hoprBalance", "nativeBalance")
@@ -771,6 +784,23 @@ mod tests {
             "{err}"
         );
         assert!(node.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_refund_check_still_reclaims() {
+        let (ledger, order) = unfilled();
+        let node = Node::new(Ledger {
+            blind: true,
+            ..ledger
+        })
+        .await;
+        let client = node.endpoint.build_client();
+        let err = give_up(&client, &node.key, node.eoa(), order, xdai(500)).await;
+        assert!(
+            matches!(err, Error::Unfilled { order: lost, reclaimed: true } if lost == order),
+            "{err}"
+        );
+        assert_eq!(node.sent(), [(ETH_FLOW, invalidateOrderCall::SELECTOR)]);
     }
 
     #[tokio::test]
