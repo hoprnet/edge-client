@@ -12,6 +12,8 @@ pub use hopr_strategy::channel_lifecycle::{
     CapacitySizingMode, ChannelLifecycleConfig, EligibilityConfig, FundingConfig, PopulationConfig,
     ResolvedFunding, SelectorProfile,
 };
+// Re-exported so consumers can configure `EdgeStrategyKind::AutoApproval` without depending on `hopr_strategy`.
+pub use hopr_strategy::auto_approval::AutoApprovalStrategyConfig;
 // Re-exported so consumers can read strategy health without depending on `hopr_strategy`.
 pub use hopr_strategy::strategy::{AtomicStrategyState, StrategyState};
 // Re-exported so consumers can fill `PixEntryConfig::state_password`; it redacts itself in `Debug`.
@@ -93,6 +95,9 @@ pub enum EdgeStrategyKind {
     /// `MultiStrategyConfig` would otherwise be sized for the largest. `hoprd` boxes the same
     /// variant of its own strategy enum for the same reason.
     ChannelLifecycle(Box<ChannelLifecycleConfig>),
+    /// Keeps the wxHOPR allowance the node's Safe grants the Channels contract topped up, so
+    /// channel opening and funding do not revert once the allowance is spent.
+    AutoApproval(AutoApprovalStrategyConfig),
     /// Pays the Exit for the traffic it delivers. See [`PixEntryConfig`].
     ///
     /// Boxed for the same reason as `ChannelLifecycle`: under `pix-curvy` the pool half carries the
@@ -670,6 +675,33 @@ pub struct MultiStrategyConfig {
     pub strategies: Vec<EdgeStrategyKind>,
 }
 
+impl EdgeStrategyKind {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::ChannelLifecycle(_) => "channel-lifecycle",
+            Self::AutoApproval(_) => "auto-approval",
+            #[cfg(feature = "pix")]
+            Self::Pix(_) => "PIX",
+        }
+    }
+}
+
+impl MultiStrategyConfig {
+    /// Rejects more than one strategy of a kind: two channel-lifecycle strategies would fight over
+    /// the same channels, two auto-approvals would race their approvals on the same Safe, and two
+    /// PIX strategies would share the Safe and state dir while the handle holds only one pool.
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        match self.strategies.iter().find(|s| !seen.insert(s.name())) {
+            Some(dup) => Err(EdgliError::ConfigError(format!(
+                "reactor supports a single {} strategy",
+                dup.name()
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Top-level incentive parameters for the channel lifecycle strategy reactor.
 ///
 /// Covers channel funding sizing, population topology, and optional address targeting.
@@ -1135,8 +1167,12 @@ pub fn default_strategy_cfg(sizing: &IncentiveConfiguration) -> Result<MultiStra
         },
         ..Default::default()
     };
+    // ChannelLifecycle stays first: callers adjust it as `strategies[0]`.
     Ok(MultiStrategyConfig {
-        strategies: vec![EdgeStrategyKind::ChannelLifecycle(Box::new(cfg))],
+        strategies: vec![
+            EdgeStrategyKind::ChannelLifecycle(Box::new(cfg)),
+            EdgeStrategyKind::AutoApproval(AutoApprovalStrategyConfig::default()),
+        ],
     })
 }
 
@@ -1451,6 +1487,34 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_a_second_strategy_of_a_kind() {
+        let mut cfg = default_strategy_cfg(&IncentiveConfiguration::default()).unwrap();
+        assert!(cfg.validate().is_ok());
+
+        cfg.strategies.push(EdgeStrategyKind::AutoApproval(
+            AutoApprovalStrategyConfig::default(),
+        ));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("single auto-approval strategy"), "{err}");
+    }
+
+    #[test]
+    fn default_strategy_cfg_keeps_the_safe_allowance_topped_up() {
+        let cfg = default_strategy_cfg(&IncentiveConfiguration::default()).unwrap();
+        assert!(matches!(
+            cfg.strategies[0],
+            EdgeStrategyKind::ChannelLifecycle(_)
+        ));
+        assert!(
+            cfg.strategies.iter().any(|s| matches!(
+                s,
+                EdgeStrategyKind::AutoApproval(c) if *c == AutoApprovalStrategyConfig::default()
+            )),
+            "the default strategies must include AutoApproval"
+        );
+    }
+
+    #[test]
     fn default_strategy_cfg_carries_every_sizing_override_through_to_the_reactor() {
         // default_strategy_cfg is what reactor callers use — prove it wires overrides through too.
         let sizing = IncentiveConfiguration {
@@ -1461,12 +1525,10 @@ mod tests {
             ..Default::default()
         };
         let cfg = default_strategy_cfg(&sizing).unwrap();
-        // let-else's wildcard arm isn't reachable under every feature set
-        let funding = match &cfg.strategies[0] {
-            EdgeStrategyKind::ChannelLifecycle(lifecycle_cfg) => &lifecycle_cfg.funding,
-            #[cfg(feature = "pix")]
-            _ => panic!("default_strategy_cfg must yield a ChannelLifecycle strategy"),
+        let EdgeStrategyKind::ChannelLifecycle(lifecycle_cfg) = &cfg.strategies[0] else {
+            panic!("default_strategy_cfg must yield a ChannelLifecycle strategy first");
         };
+        let funding = &lifecycle_cfg.funding;
         assert_eq!(funding.initial_capacity, ByteSize::mib(640));
         assert_eq!(funding.topup_capacity, ByteSize::mib(384));
         assert_eq!(funding.lower_capacity_threshold, ByteSize::mib(128));
