@@ -81,7 +81,6 @@
     {
       "description": "Disable known-incompatible crate updates",
       "matchPackageNames": [
-        "libp2p-stream",
         "parameterized",
         "cipher",
         "chacha20",
