@@ -107,7 +107,7 @@ is on by default).
 
 See `src/client.rs` for `run_hopr_edge_node_with` (spawn helper) and
 `Edgli::run_reactor_from_cfg` (edge strategy reactor: channel funding,
-pending-close sweeping) when the `blokli` feature is enabled.
+Safe allowance top-up, pending-close sweeping) when the `blokli` feature is enabled.
 
 ### PIX
 

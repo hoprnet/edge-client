@@ -29,7 +29,11 @@ fn readme_pix_snippet_compiles_and_runs() -> anyhow::Result<()> {
             state_dir: None,
             state_password: "correct horse battery staple".to_owned().into(),
         })));
-    assert_eq!(strategies.strategies.len(), 2);
+    // Appended after the defaults (ChannelLifecycle, AutoApproval), whatever their number.
+    assert!(matches!(
+        strategies.strategies.last(),
+        Some(EdgeStrategyKind::Pix(_))
+    ));
 
     // Ask: with_pix/pix_ssa_quota need a live node; both wrap the free function below.
     let cfg = edgli::hopr_lib::config::HoprLibConfig::default();
