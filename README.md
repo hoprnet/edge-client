@@ -299,6 +299,11 @@ fill is seen as xHOPR arriving on the node. An order that expires unfilled has
 its xDAI taken back with `invalidateOrder`, and the attempt ends in
 `Error::Unfilled`.
 
+An embedder that wants to act while the order fills takes the two steps apart:
+`cowswap::place_wxhopr_order` returns once the order transaction is confirmed,
+and `Pending::settle` on what it hands back does the wait, the wrap and the
+transfer.
+
 What an embedder has to know:
 
 - The transactions use the node key's nonce, so run an attempt while the node is
