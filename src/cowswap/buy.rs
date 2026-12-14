@@ -81,11 +81,13 @@ pub enum BuyOutcome {
 
 /// One purchase attempt: sells the node's xDAI above `cfg.keep` for xHOPR, wraps it and moves the wxHOPR to `safe`.
 /// Without a Safe the wxHOPR stays on the node, for the Safe deployment to take along.
+/// `on_placed` runs once the order transaction is confirmed, before the wait for its fill.
 pub async fn buy_wxhopr(
     blokli_endpoint: &BlokliEndpoint,
     chain_key: &ChainKeypair,
     safe: Option<Address>,
     cfg: &BuyConfig,
+    on_placed: impl FnOnce(PlacedOrder) + Send,
 ) -> Result<BuyOutcome, Error> {
     let blokli = blokli_endpoint.build_client();
     let eoa = evm(chain_key.public().to_address());
@@ -105,6 +107,7 @@ pub async fn buy_wxhopr(
             },
         )?;
         let order = place(&blokli, chain_key, eoa, sell, cfg.order_validity).await?;
+        on_placed(order);
         if !await_fill(&blokli, eoa, order.valid_to, cfg.poll_interval).await {
             return Err(give_up(&blokli, chain_key, eoa, order, wallet.native).await);
         }
@@ -384,6 +387,7 @@ mod tests {
         safe: Address,
         endpoint: BlokliEndpoint,
         ledger: Arc<Mutex<Ledger>>,
+        placed: Mutex<Vec<PlacedOrder>>,
     }
 
     impl Node {
@@ -397,6 +401,7 @@ mod tests {
                 safe: ChainKeypair::random().public().to_address(),
                 endpoint: BlokliEndpoint::new(url),
                 ledger,
+                placed: Mutex::default(),
             }
         }
 
@@ -410,7 +415,16 @@ mod tests {
                 ..Default::default()
             };
             adjust(&mut cfg);
-            buy_wxhopr(&self.endpoint, &self.key, Some(self.safe), &cfg).await
+            self.buy_into(Some(self.safe), &cfg).await
+        }
+
+        async fn buy_into(
+            &self,
+            safe: Option<Address>,
+            cfg: &BuyConfig,
+        ) -> Result<BuyOutcome, Error> {
+            let on_placed = |order| self.placed.lock().unwrap().push(order);
+            buy_wxhopr(&self.endpoint, &self.key, safe, cfg, on_placed).await
         }
 
         fn sent(&self) -> Vec<(EvmAddress, [u8; 4])> {
@@ -454,22 +468,23 @@ mod tests {
         let moved = transferCall::abi_decode(&forward.input).unwrap();
         assert_eq!((moved.to, moved.amount), (evm(node.safe), bought));
         assert!(ledger.wxhopr.is_zero());
+
+        let [reported] = node.placed.lock().unwrap()[..] else {
+            panic!("expected one placed order");
+        };
+        assert_eq!(reported.sell, order.value);
+        assert_eq!(reported.valid_to, placed.validTo);
     }
 
     #[tokio::test]
     async fn without_a_safe_the_wxhopr_stays_on_the_node() {
         let node = Node::new(Ledger::default()).await;
         let bought = U256::from(1234 * ONE);
-        let outcome = buy_wxhopr(
-            &node.endpoint,
-            &node.key,
-            None,
-            &BuyConfig {
-                poll_interval: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .await;
+        let cfg = BuyConfig {
+            poll_interval: Duration::ZERO,
+            ..Default::default()
+        };
+        let outcome = node.buy_into(None, &cfg).await;
         assert_eq!(outcome.unwrap(), BuyOutcome::Filled { bought });
         assert_eq!(
             node.sent(),
@@ -533,6 +548,7 @@ mod tests {
                 (WXHOPR_TOKEN, transferCall::SELECTOR)
             ]
         );
+        assert!(node.placed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -581,6 +597,7 @@ mod tests {
             "{err}"
         );
         assert_eq!(node.sent().len(), 1);
+        assert!(node.placed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -727,7 +744,9 @@ mod tests {
             swap_above: "0.02 xDai".parse().unwrap(),
             ..Default::default()
         };
-        let outcome = buy_wxhopr(&endpoint, &key, Some(safe), &cfg).await.unwrap();
+        let outcome = buy_wxhopr(&endpoint, &key, Some(safe), &cfg, |_| {})
+            .await
+            .unwrap();
         assert!(
             matches!(outcome, BuyOutcome::Filled { bought } if !bought.is_zero()),
             "{outcome}"
