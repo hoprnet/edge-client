@@ -79,60 +79,122 @@ pub enum BuyOutcome {
     NothingToSwap,
 }
 
-/// One purchase attempt: sells the node's xDAI above `cfg.keep` for xHOPR, wraps it and moves the wxHOPR to `safe`.
-/// Without a Safe the wxHOPR stays on the node, for the Safe deployment to take along.
+/// What [`place_wxhopr_order`] left to do; a [`Pending`] purchase is finished by [`Pending::settle`].
+pub enum Placement {
+    /// The node holds less xDAI than [`BuyConfig::swap_above`].
+    NothingToSwap,
+    /// xHOPR left over from an earlier attempt; nothing new was placed.
+    Leftover(Pending),
+    Placed(PlacedOrder, Pending),
+}
+
+/// A purchase whose xHOPR is still to be wrapped and moved.
+#[must_use = "a placed order is only wrapped, or reclaimed on expiry, by settling it"]
+pub struct Pending {
+    blokli: BlokliClient,
+    chain_key: ChainKeypair,
+    safe: Option<Address>,
+    poll_interval: Duration,
+    /// The order to wait for and the node xDAI before it; none when the xHOPR is already there.
+    order: Option<(PlacedOrder, U256)>,
+}
+
+impl Pending {
+    /// Waits for the fill, wraps the xHOPR and moves the wxHOPR to the Safe; an order that expires has its xDAI
+    /// reclaimed. Without a Safe the wxHOPR stays on the node, for the Safe deployment to take along.
+    pub async fn settle(self) -> Result<BuyOutcome, Error> {
+        let Self {
+            blokli,
+            chain_key,
+            safe,
+            poll_interval,
+            order,
+        } = self;
+        let eoa = evm(chain_key.public().to_address());
+        if let Some((order, native_before)) = order
+            && !await_fill(&blokli, eoa, order.valid_to, poll_interval).await
+        {
+            return Err(give_up(&blokli, &chain_key, eoa, order, native_before).await);
+        }
+
+        let bought = wrap(&blokli, &chain_key, eoa).await?;
+        let Some(safe) = safe.map(evm) else {
+            tracing::info!(%bought, "bought wxHOPR, kept on the node until its safe exists");
+            return Ok(BuyOutcome::Filled { bought });
+        };
+        let data = transferCall {
+            to: safe,
+            amount: bought,
+        }
+        .abi_encode();
+        let call = Call {
+            what: "wxHOPR transfer to the safe",
+            to: WXHOPR_TOKEN,
+            value: U256::ZERO,
+            data,
+            gas_limit: FORWARD_GAS,
+        };
+        tx::send(&blokli, &chain_key, call).await?;
+        tracing::info!(%bought, %safe, "bought wxHOPR for the safe");
+        Ok(BuyOutcome::Filled { bought })
+    }
+}
+
+/// First step of a purchase: sells the node's xDAI above `cfg.keep` for xHOPR and returns once the order
+/// transaction is confirmed, so the caller can act while it fills.
+pub async fn place_wxhopr_order(
+    blokli_endpoint: &BlokliEndpoint,
+    chain_key: &ChainKeypair,
+    safe: Option<Address>,
+    cfg: &BuyConfig,
+) -> Result<Placement, Error> {
+    let blokli = blokli_endpoint.build_client();
+    let eoa = evm(chain_key.public().to_address());
+    let pending = |blokli, order| Pending {
+        blokli,
+        chain_key: chain_key.clone(),
+        safe,
+        poll_interval: cfg.poll_interval,
+        order,
+    };
+
+    let wallet = chain::wallet(&blokli, eoa).await?;
+    if !wallet.xhopr.is_zero() {
+        tracing::info!(xhopr = %wallet.xhopr, "wrapping the xHOPR an earlier purchase left on the node");
+        return Ok(Placement::Leftover(pending(blokli, None)));
+    }
+    if wallet.native < wei(cfg.swap_above) {
+        tracing::debug!(native = %wallet.native, "node xDAI is below the swap line - nothing to buy");
+        return Ok(Placement::NothingToSwap);
+    }
+    let keep = wei(cfg.keep);
+    let sell = sell_amount(wallet.native, keep, wallet.max_fee_per_gas).ok_or(
+        Error::NothingAboveKeep {
+            native: wallet.native,
+            keep,
+        },
+    )?;
+    let order = place(&blokli, chain_key, eoa, sell, cfg.order_validity).await?;
+    Ok(Placement::Placed(
+        order,
+        pending(blokli, Some((order, wallet.native))),
+    ))
+}
+
+/// One purchase attempt, both steps in one call: [`place_wxhopr_order`], then [`Pending::settle`].
 pub async fn buy_wxhopr(
     blokli_endpoint: &BlokliEndpoint,
     chain_key: &ChainKeypair,
     safe: Option<Address>,
     cfg: &BuyConfig,
 ) -> Result<BuyOutcome, Error> {
-    let blokli = blokli_endpoint.build_client();
-    let eoa = evm(chain_key.public().to_address());
-
-    let wallet = chain::wallet(&blokli, eoa).await?;
-    if !wallet.xhopr.is_zero() {
-        tracing::info!(xhopr = %wallet.xhopr, "wrapping the xHOPR an earlier purchase left on the node");
-    } else if wallet.native < wei(cfg.swap_above) {
-        tracing::debug!(native = %wallet.native, "node xDAI is below the swap line - nothing to buy");
-        return Ok(BuyOutcome::NothingToSwap);
-    } else {
-        let keep = wei(cfg.keep);
-        let sell = sell_amount(wallet.native, keep, wallet.max_fee_per_gas).ok_or(
-            Error::NothingAboveKeep {
-                native: wallet.native,
-                keep,
-            },
-        )?;
-        let order = place(&blokli, chain_key, eoa, sell, cfg.order_validity).await?;
-        if !await_fill(&blokli, eoa, order.valid_to, cfg.poll_interval).await {
-            return Err(give_up(&blokli, chain_key, eoa, order, wallet.native).await);
-        }
+    match place_wxhopr_order(blokli_endpoint, chain_key, safe, cfg).await? {
+        Placement::NothingToSwap => Ok(BuyOutcome::NothingToSwap),
+        Placement::Leftover(pending) | Placement::Placed(_, pending) => pending.settle().await,
     }
-
-    let bought = wrap(&blokli, chain_key, eoa).await?;
-    let Some(safe) = safe.map(evm) else {
-        tracing::info!(%bought, "bought wxHOPR, kept on the node until its safe exists");
-        return Ok(BuyOutcome::Filled { bought });
-    };
-    let data = transferCall {
-        to: safe,
-        amount: bought,
-    }
-    .abi_encode();
-    let call = Call {
-        what: "wxHOPR transfer to the safe",
-        to: WXHOPR_TOKEN,
-        value: U256::ZERO,
-        data,
-        gas_limit: FORWARD_GAS,
-    };
-    tx::send(&blokli, chain_key, call).await?;
-    tracing::info!(%bought, %safe, "bought wxHOPR for the safe");
-    Ok(BuyOutcome::Filled { bought })
 }
 
-/// Takes back the xDAI of an unfilled order, for an attempt interrupted before [`buy_wxhopr`] could do so itself.
+/// Takes back the xDAI of an unfilled order, for an attempt interrupted before [`Pending::settle`] could do so itself.
 pub async fn reclaim(
     blokli_endpoint: &BlokliEndpoint,
     chain_key: &ChainKeypair,
@@ -205,7 +267,15 @@ async fn give_up(
     let refunded = match chain::wallet(client, eoa).await {
         // A refund puts the node back within gas of where it started; half the sale tells that from no refund.
         Ok(wallet) => wallet.native.saturating_add(order.sell / U256::from(2)) >= native_before,
-        Err(err) => return err,
+        Err(err) => {
+            // Unknown is treated as not refunded: reclaiming a refunded order only fails.
+            tracing::warn!(
+                ?err,
+                ?order,
+                "could not check an expired cow order for a refund"
+            );
+            false
+        }
     };
     let reclaimed = refunded
         || invalidate(client, key, &order)
@@ -305,6 +375,8 @@ mod tests {
         fill: U256,
         status: &'static str,
         refuse: bool,
+        /// Fails the native balance read.
+        blind: bool,
         sent: Vec<Sent>,
     }
 
@@ -317,6 +389,7 @@ mod tests {
                 fill: U256::from(1234 * ONE),
                 status: "CONFIRMED",
                 refuse: false,
+                blind: false,
                 sent: Vec::new(),
             }
         }
@@ -365,6 +438,8 @@ mod tests {
                 stub::transaction_answer("sendTransactionAsync", self.sent.len(), "SUBMITTED")
             } else if body.contains("transaction(") {
                 stub::transaction_answer("transaction", self.sent.len(), self.status)
+            } else if body.contains("nativeBalance") && self.blind {
+                r#"{"errors":[{"message":"unavailable"}]}"#.into()
             } else if body.contains("nativeBalance") {
                 balance(self.native, "xDai")
                     .replace("hoprBalance", "nativeBalance")
@@ -410,7 +485,25 @@ mod tests {
                 ..Default::default()
             };
             adjust(&mut cfg);
-            buy_wxhopr(&self.endpoint, &self.key, Some(self.safe), &cfg).await
+            self.buy_into(Some(self.safe), &cfg).await
+        }
+
+        async fn buy_into(
+            &self,
+            safe: Option<Address>,
+            cfg: &BuyConfig,
+        ) -> Result<BuyOutcome, Error> {
+            buy_wxhopr(&self.endpoint, &self.key, safe, cfg).await
+        }
+
+        async fn place(&self) -> Placement {
+            let cfg = BuyConfig {
+                poll_interval: Duration::ZERO,
+                ..Default::default()
+            };
+            place_wxhopr_order(&self.endpoint, &self.key, Some(self.safe), &cfg)
+                .await
+                .unwrap()
         }
 
         fn sent(&self) -> Vec<(EvmAddress, [u8; 4])> {
@@ -457,19 +550,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_placed_order_is_handed_back_before_its_fill_is_settled() {
+        let node = Node::new(Ledger::default()).await;
+        let Placement::Placed(order, pending) = node.place().await else {
+            panic!("expected a placed order");
+        };
+        assert_eq!(node.sent(), [(ETH_FLOW, createOrderCall::SELECTOR)]);
+        {
+            let ledger = node.ledger.lock().unwrap();
+            let sent = createOrderCall::abi_decode(&ledger.sent[0].input).unwrap();
+            assert_eq!(order.sell, ledger.sent[0].value);
+            assert_eq!(order.valid_to, sent.order.validTo);
+        }
+
+        let bought = U256::from(1234 * ONE);
+        assert_eq!(
+            pending.settle().await.unwrap(),
+            BuyOutcome::Filled { bought }
+        );
+        assert_eq!(node.sent().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_node_below_the_swap_line_places_nothing() {
+        let node = Node::new(Ledger {
+            native: xdai(99),
+            ..Default::default()
+        })
+        .await;
+        assert!(matches!(node.place().await, Placement::NothingToSwap));
+        assert!(node.sent().is_empty());
+    }
+
+    #[tokio::test]
     async fn without_a_safe_the_wxhopr_stays_on_the_node() {
         let node = Node::new(Ledger::default()).await;
         let bought = U256::from(1234 * ONE);
-        let outcome = buy_wxhopr(
-            &node.endpoint,
-            &node.key,
-            None,
-            &BuyConfig {
-                poll_interval: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .await;
+        let cfg = BuyConfig {
+            poll_interval: Duration::ZERO,
+            ..Default::default()
+        };
+        let outcome = node.buy_into(None, &cfg).await;
         assert_eq!(outcome.unwrap(), BuyOutcome::Filled { bought });
         assert_eq!(
             node.sent(),
@@ -524,7 +645,11 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let outcome = node.buy(|_| {}).await.unwrap();
+        let Placement::Leftover(pending) = node.place().await else {
+            panic!("expected leftover xHOPR");
+        };
+        assert!(node.sent().is_empty());
+        let outcome = pending.settle().await.unwrap();
         assert_eq!(outcome, BuyOutcome::Filled { bought: left });
         assert_eq!(
             node.sent(),
@@ -659,6 +784,23 @@ mod tests {
             "{err}"
         );
         assert!(node.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_refund_check_still_reclaims() {
+        let (ledger, order) = unfilled();
+        let node = Node::new(Ledger {
+            blind: true,
+            ..ledger
+        })
+        .await;
+        let client = node.endpoint.build_client();
+        let err = give_up(&client, &node.key, node.eoa(), order, xdai(500)).await;
+        assert!(
+            matches!(err, Error::Unfilled { order: lost, reclaimed: true } if lost == order),
+            "{err}"
+        );
+        assert_eq!(node.sent(), [(ETH_FLOW, invalidateOrderCall::SELECTOR)]);
     }
 
     #[tokio::test]

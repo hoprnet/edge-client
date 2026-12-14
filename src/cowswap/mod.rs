@@ -40,7 +40,9 @@ use crate::blokli::ChainKeypair;
 use crate::endpoint::BlokliEndpoint;
 use crate::errors::EdgliError;
 
-pub use buy::{BuyConfig, BuyOutcome, PlacedOrder, buy_wxhopr, reclaim};
+pub use buy::{
+    BuyConfig, BuyOutcome, Pending, PlacedOrder, Placement, buy_wxhopr, place_wxhopr_order, reclaim,
+};
 
 /// xDAI a node should hold for gas: what a refuel buys and what a wxHOPR purchase leaves behind.
 pub const DEFAULT_GAS_TARGET: &str = "0.01 xDai";
