@@ -675,6 +675,33 @@ pub struct MultiStrategyConfig {
     pub strategies: Vec<EdgeStrategyKind>,
 }
 
+impl EdgeStrategyKind {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::ChannelLifecycle(_) => "channel-lifecycle",
+            Self::AutoApproval(_) => "auto-approval",
+            #[cfg(feature = "pix")]
+            Self::Pix(_) => "PIX",
+        }
+    }
+}
+
+impl MultiStrategyConfig {
+    /// Rejects more than one strategy of a kind: two channel-lifecycle strategies would fight over
+    /// the same channels, two auto-approvals would race their approvals on the same Safe, and two
+    /// PIX strategies would share the Safe and state dir while the handle holds only one pool.
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        match self.strategies.iter().find(|s| !seen.insert(s.name())) {
+            Some(dup) => Err(EdgliError::ConfigError(format!(
+                "reactor supports a single {} strategy",
+                dup.name()
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Top-level incentive parameters for the channel lifecycle strategy reactor.
 ///
 /// Covers channel funding sizing, population topology, and optional address targeting.
@@ -1457,6 +1484,18 @@ mod tests {
             cfg.strategies[0],
             EdgeStrategyKind::ChannelLifecycle(_)
         ));
+    }
+
+    #[test]
+    fn validate_rejects_a_second_strategy_of_a_kind() {
+        let mut cfg = default_strategy_cfg(&IncentiveConfiguration::default()).unwrap();
+        assert!(cfg.validate().is_ok());
+
+        cfg.strategies.push(EdgeStrategyKind::AutoApproval(
+            AutoApprovalStrategyConfig::default(),
+        ));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("single auto-approval strategy"), "{err}");
     }
 
     #[test]

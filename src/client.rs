@@ -690,9 +690,6 @@ impl Edgli {
             Box<dyn Strategy + Send>,
             hopr_strategy::channel_lifecycle::ChannelLifecycleConfig,
         )> = None;
-        let mut auto_approval_enabled = false;
-        #[cfg(feature = "pix")]
-        let mut pix_enabled = false;
         #[cfg(feature = "pix-curvy")]
         let mut pix_float: Option<PixFloatHandle> = None;
         #[cfg(feature = "pix-curvy")]
@@ -710,28 +707,16 @@ impl Edgli {
             safe_reserve.clone(),
             lifecycle_modes.clone(),
         ));
+        cfg.validate()?;
         for kind in cfg.strategies {
             let built: Option<Box<dyn Strategy + Send>> = match kind {
                 EdgeStrategyKind::ChannelLifecycle(sub_cfg) => {
-                    // Two would fight over the same channels, and one handle can't report both.
-                    if lifecycle.is_some() {
-                        return Err(EdgliError::ConfigError(
-                            "reactor supports a single channel-lifecycle strategy".into(),
-                        ));
-                    }
                     let built = ChannelLifecycleStrategy::new((*sub_cfg).clone())
                         .build(Arc::clone(&policy_node))?;
                     lifecycle = Some((built, *sub_cfg));
                     None
                 }
                 EdgeStrategyKind::AutoApproval(sub_cfg) => {
-                    // Two would race each other's approvals on the same Safe.
-                    if auto_approval_enabled {
-                        return Err(EdgliError::ConfigError(
-                            "reactor supports a single auto-approval strategy".into(),
-                        ));
-                    }
-                    auto_approval_enabled = true;
                     // On the node itself, not `policy_node`: approving the allowance moves no wxHOPR,
                     // so the PIX reserve and lifecycle modes do not apply to it.
                     Some(
@@ -741,13 +726,6 @@ impl Edgli {
                 }
                 #[cfg(feature = "pix")]
                 EdgeStrategyKind::Pix(sub_cfg) => {
-                    // Two would share the Safe and state dir, and the handle can hold only one pool.
-                    if pix_enabled {
-                        return Err(EdgliError::ConfigError(
-                            "reactor supports a single PIX strategy".into(),
-                        ));
-                    }
-                    pix_enabled = true;
                     // Only trace of which pool this build picked, and anonymity differs between them -- worth logging.
                     tracing::info!(
                         pool = PIX_POOL,
