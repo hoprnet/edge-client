@@ -1,4 +1,4 @@
-//! Buys wxHOPR for the Safe with node xDAI: a CoW ETH-flow order, a wrap and a transfer, each relayed by Blokli.
+//! Buys wxHOPR with node xDAI: a CoW ETH-flow order, a wrap and a transfer to the Safe, each relayed by Blokli.
 
 use std::time::Duration;
 
@@ -72,7 +72,7 @@ pub struct PlacedOrder {
 
 #[derive(Debug, PartialEq, Eq, strum::Display)]
 pub enum BuyOutcome {
-    /// wxHOPR wei moved into the Safe.
+    /// wxHOPR wei bought: moved into the Safe, or left on the node without one.
     #[strum(to_string = "Filled({bought})")]
     Filled { bought: U256 },
     /// The node holds less xDAI than [`BuyConfig::swap_above`].
@@ -80,14 +80,15 @@ pub enum BuyOutcome {
 }
 
 /// One purchase attempt: sells the node's xDAI above `cfg.keep` for xHOPR, wraps it and moves the wxHOPR to `safe`.
+/// Without a Safe the wxHOPR stays on the node, for the Safe deployment to take along.
 pub async fn buy_wxhopr(
     blokli_endpoint: &BlokliEndpoint,
     chain_key: &ChainKeypair,
-    safe: Address,
+    safe: Option<Address>,
     cfg: &BuyConfig,
 ) -> Result<BuyOutcome, Error> {
     let blokli = blokli_endpoint.build_client();
-    let (safe, eoa) = (evm(safe), evm(chain_key.public().to_address()));
+    let eoa = evm(chain_key.public().to_address());
 
     let wallet = chain::wallet(&blokli, eoa).await?;
     if !wallet.xhopr.is_zero() {
@@ -110,6 +111,10 @@ pub async fn buy_wxhopr(
     }
 
     let bought = wrap(&blokli, chain_key, eoa).await?;
+    let Some(safe) = safe.map(evm) else {
+        tracing::info!(%bought, "bought wxHOPR, kept on the node until its safe exists");
+        return Ok(BuyOutcome::Filled { bought });
+    };
     let data = transferCall {
         to: safe,
         amount: bought,
@@ -405,7 +410,7 @@ mod tests {
                 ..Default::default()
             };
             adjust(&mut cfg);
-            buy_wxhopr(&self.endpoint, &self.key, self.safe, &cfg).await
+            buy_wxhopr(&self.endpoint, &self.key, Some(self.safe), &cfg).await
         }
 
         fn sent(&self) -> Vec<(EvmAddress, [u8; 4])> {
@@ -449,6 +454,31 @@ mod tests {
         let moved = transferCall::abi_decode(&forward.input).unwrap();
         assert_eq!((moved.to, moved.amount), (evm(node.safe), bought));
         assert!(ledger.wxhopr.is_zero());
+    }
+
+    #[tokio::test]
+    async fn without_a_safe_the_wxhopr_stays_on_the_node() {
+        let node = Node::new(Ledger::default()).await;
+        let bought = U256::from(1234 * ONE);
+        let outcome = buy_wxhopr(
+            &node.endpoint,
+            &node.key,
+            None,
+            &BuyConfig {
+                poll_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(outcome.unwrap(), BuyOutcome::Filled { bought });
+        assert_eq!(
+            node.sent(),
+            [
+                (ETH_FLOW, createOrderCall::SELECTOR),
+                (XHOPR_TOKEN, transferAndCallCall::SELECTOR)
+            ]
+        );
+        assert_eq!(node.ledger.lock().unwrap().wxhopr, bought);
     }
 
     #[tokio::test]
@@ -697,7 +727,7 @@ mod tests {
             swap_above: "0.02 xDai".parse().unwrap(),
             ..Default::default()
         };
-        let outcome = buy_wxhopr(&endpoint, &key, safe, &cfg).await.unwrap();
+        let outcome = buy_wxhopr(&endpoint, &key, Some(safe), &cfg).await.unwrap();
         assert!(
             matches!(outcome, BuyOutcome::Filled { bought } if !bought.is_zero()),
             "{outcome}"

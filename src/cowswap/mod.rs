@@ -9,7 +9,7 @@
 //! start. When to attempt, and how long to wait after a failed one, is the embedder's call, as only
 //! it knows whether the orderbook is reachable; [`Error::is_permanent`] tells it when to stop.
 //!
-//! [`buy_wxhopr`] goes the other way: node xDAI into Safe wxHOPR, through an on-chain ETH-flow order relayed by Blokli.
+//! [`buy_wxhopr`] goes the other way: node xDAI into wxHOPR for the Safe, through an on-chain ETH-flow order relayed by Blokli.
 
 mod api;
 mod buy;
