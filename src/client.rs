@@ -51,6 +51,11 @@ const PIX_POOL: &str = "non-anonymous-secp256k1";
 #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
 const PIX_POOL: &str = "curvy";
 
+/// How often the auto-approval strategy re-reads the Safe allowance besides reacting to its updates;
+/// the same default hoprd uses for its strategies.
+#[cfg(feature = "blokli")]
+const AUTO_APPROVAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The chain connector this client talks to Blokli with.
 pub type EdgeChainConnector = hopr_chain_connector::HoprBlockchainSafeInMemoryConnector<
     hopr_chain_connector::blokli_client::BlokliClient,
@@ -668,6 +673,7 @@ impl Edgli {
         #[cfg(feature = "pix")]
         use hopr_strategy::pix::strategy::PixStrategy;
         use hopr_strategy::{
+            auto_approval::AutoApprovalStrategy,
             channel_lifecycle::ChannelLifecycleStrategy,
             strategy::{MultiStrategy, Strategy},
         };
@@ -684,8 +690,6 @@ impl Edgli {
             Box<dyn Strategy + Send>,
             hopr_strategy::channel_lifecycle::ChannelLifecycleConfig,
         )> = None;
-        #[cfg(feature = "pix")]
-        let mut pix_enabled = false;
         #[cfg(feature = "pix-curvy")]
         let mut pix_float: Option<PixFloatHandle> = None;
         #[cfg(feature = "pix-curvy")]
@@ -703,29 +707,25 @@ impl Edgli {
             safe_reserve.clone(),
             lifecycle_modes.clone(),
         ));
+        cfg.validate()?;
         for kind in cfg.strategies {
             let built: Option<Box<dyn Strategy + Send>> = match kind {
                 EdgeStrategyKind::ChannelLifecycle(sub_cfg) => {
-                    // Two would fight over the same channels, and one handle can't report both.
-                    if lifecycle.is_some() {
-                        return Err(EdgliError::ConfigError(
-                            "reactor supports a single channel-lifecycle strategy".into(),
-                        ));
-                    }
                     let built = ChannelLifecycleStrategy::new((*sub_cfg).clone())
                         .build(Arc::clone(&policy_node))?;
                     lifecycle = Some((built, *sub_cfg));
                     None
                 }
+                EdgeStrategyKind::AutoApproval(sub_cfg) => {
+                    // On the node itself, not `policy_node`: approving the allowance moves no wxHOPR,
+                    // so the PIX reserve and lifecycle modes do not apply to it.
+                    Some(
+                        AutoApprovalStrategy::new(sub_cfg, AUTO_APPROVAL_INTERVAL)
+                            .build(Arc::clone(&node))?,
+                    )
+                }
                 #[cfg(feature = "pix")]
                 EdgeStrategyKind::Pix(sub_cfg) => {
-                    // Two would share the Safe and state dir, and the handle can hold only one pool.
-                    if pix_enabled {
-                        return Err(EdgliError::ConfigError(
-                            "reactor supports a single PIX strategy".into(),
-                        ));
-                    }
-                    pix_enabled = true;
                     // Only trace of which pool this build picked, and anonymity differs between them -- worth logging.
                     tracing::info!(
                         pool = PIX_POOL,
@@ -825,13 +825,9 @@ impl Edgli {
         let mut multi_strategy = MultiStrategy::new(strategies);
 
         #[cfg(feature = "pix-curvy")]
-        let safe_policy = pix_float.clone().zip(pix_funding).map(|(float, policy)| {
+        let safe_policy = pix_funding.map(|policy| {
             let node = Arc::clone(&node);
             crate::safe_policy::run_safe_policy(
-                move || {
-                    let float = float.clone();
-                    async move { float.available_balance().await }
-                },
                 move || {
                     let node = Arc::clone(&node);
                     async move {
@@ -842,7 +838,7 @@ impl Edgli {
                         .await
                     }
                 },
-                policy,
+                policy.top_up,
                 safe_reserve.clone(),
                 lifecycle_mode,
             )
