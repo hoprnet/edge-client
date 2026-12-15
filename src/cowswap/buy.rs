@@ -140,32 +140,78 @@ impl Pending {
     }
 }
 
-/// First step of a purchase: sells the node's xDAI above `cfg.keep` for xHOPR and returns once the order
-/// transaction is confirmed, so the caller can act while it fills.
-pub async fn place_wxhopr_order(
+/// What [`prepare_wxhopr_order`] found to do.
+pub enum Preparation {
+    /// The node holds less xDAI than [`BuyConfig::swap_above`].
+    NothingToSwap,
+    /// xHOPR left over from an earlier attempt; nothing new is placed.
+    Leftover(Pending),
+    Order(Unsent),
+}
+
+/// An order that is decided but not on chain yet, so the caller can record it before [`Unsent::send`].
+#[must_use = "an order is only placed by sending it"]
+pub struct Unsent {
+    pending: Pending,
+    order: PlacedOrder,
+    native_before: U256,
+}
+
+impl Unsent {
+    /// What [`reclaim`] needs, known before the send: a send cut short may still put the order on chain.
+    pub fn order(&self) -> PlacedOrder {
+        self.order
+    }
+
+    /// Returns once the order transaction is confirmed, so the caller can act while it fills.
+    pub async fn send(self) -> Result<Pending, Error> {
+        let Self {
+            mut pending,
+            order,
+            native_before,
+        } = self;
+        let eoa = evm(pending.chain_key.public().to_address());
+        let call = Call {
+            what: "cow order",
+            to: ETH_FLOW,
+            value: order.sell,
+            data: createOrderCall {
+                order: ethflow::order(eoa, order.sell, order.valid_to),
+            }
+            .abi_encode(),
+            gas_limit: CREATE_ORDER_GAS,
+        };
+        let hash = tx::send(&pending.blokli, &pending.chain_key, call).await?;
+        tracing::info!(%hash, ?order, "placed cow eth-flow order");
+        pending.order = Some((order, native_before));
+        Ok(pending)
+    }
+}
+
+/// First step of a purchase: decides what to sell of the node's xDAI above `cfg.keep`, and sends nothing.
+pub async fn prepare_wxhopr_order(
     blokli_endpoint: &BlokliEndpoint,
     chain_key: &ChainKeypair,
     safe: Option<Address>,
     cfg: &BuyConfig,
-) -> Result<Placement, Error> {
+) -> Result<Preparation, Error> {
     let blokli = blokli_endpoint.build_client();
     let eoa = evm(chain_key.public().to_address());
-    let pending = |blokli, order| Pending {
+    let wallet = chain::wallet(&blokli, eoa).await?;
+    let pending = Pending {
         blokli,
         chain_key: chain_key.clone(),
         safe,
         poll_interval: cfg.poll_interval,
-        order,
+        order: None,
     };
-
-    let wallet = chain::wallet(&blokli, eoa).await?;
     if !wallet.xhopr.is_zero() {
         tracing::info!(xhopr = %wallet.xhopr, "wrapping the xHOPR an earlier purchase left on the node");
-        return Ok(Placement::Leftover(pending(blokli, None)));
+        return Ok(Preparation::Leftover(pending));
     }
     if wallet.native < wei(cfg.swap_above) {
         tracing::debug!(native = %wallet.native, "node xDAI is below the swap line - nothing to buy");
-        return Ok(Placement::NothingToSwap);
+        return Ok(Preparation::NothingToSwap);
     }
     let keep = wei(cfg.keep);
     let sell = sell_amount(wallet.native, keep, wallet.max_fee_per_gas).ok_or(
@@ -174,11 +220,29 @@ pub async fn place_wxhopr_order(
             keep,
         },
     )?;
-    let order = place(&blokli, chain_key, eoa, sell, cfg.order_validity).await?;
-    Ok(Placement::Placed(
-        order,
-        pending(blokli, Some((order, wallet.native))),
-    ))
+    let valid_to = u32::try_from(unix_now() + cfg.order_validity.as_secs()).unwrap_or(u32::MAX);
+    Ok(Preparation::Order(Unsent {
+        pending,
+        order: PlacedOrder { sell, valid_to },
+        native_before: wallet.native,
+    }))
+}
+
+/// [`prepare_wxhopr_order`] and [`Unsent::send`] in one call, for a caller that keeps no record of the order.
+pub async fn place_wxhopr_order(
+    blokli_endpoint: &BlokliEndpoint,
+    chain_key: &ChainKeypair,
+    safe: Option<Address>,
+    cfg: &BuyConfig,
+) -> Result<Placement, Error> {
+    match prepare_wxhopr_order(blokli_endpoint, chain_key, safe, cfg).await? {
+        Preparation::NothingToSwap => Ok(Placement::NothingToSwap),
+        Preparation::Leftover(pending) => Ok(Placement::Leftover(pending)),
+        Preparation::Order(unsent) => {
+            let order = unsent.order();
+            Ok(Placement::Placed(order, unsent.send().await?))
+        }
+    }
 }
 
 /// One purchase attempt, both steps in one call: [`place_wxhopr_order`], then [`Pending::settle`].
@@ -210,28 +274,6 @@ fn sell_amount(native: U256, keep: U256, max_fee_per_gas: u128) -> Option<U256> 
         .checked_sub(keep)?
         .checked_sub(gas)
         .filter(|sell| !sell.is_zero())
-}
-
-async fn place(
-    client: &BlokliClient,
-    key: &ChainKeypair,
-    eoa: EvmAddress,
-    sell: U256,
-    validity: Duration,
-) -> Result<PlacedOrder, Error> {
-    let valid_to = u32::try_from(unix_now() + validity.as_secs()).unwrap_or(u32::MAX);
-    let placed = PlacedOrder { sell, valid_to };
-    let order = ethflow::order(eoa, sell, valid_to);
-    let call = Call {
-        what: "cow order",
-        to: ETH_FLOW,
-        value: sell,
-        data: createOrderCall { order }.abi_encode(),
-        gas_limit: CREATE_ORDER_GAS,
-    };
-    let hash = tx::send(client, key, call).await?;
-    tracing::info!(%hash, ?placed, "placed cow eth-flow order");
-    Ok(placed)
 }
 
 /// Blokli cannot read the order, so a fill shows as xHOPR arriving on the node, which held none when it placed.
@@ -569,6 +611,27 @@ mod tests {
             BuyOutcome::Filled { bought }
         );
         assert_eq!(node.sent().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_order_is_known_before_anything_is_sent() {
+        let node = Node::new(Ledger::default()).await;
+        let cfg = BuyConfig {
+            poll_interval: Duration::from_millis(1),
+            ..BuyConfig::default()
+        };
+        let prepared = prepare_wxhopr_order(&node.endpoint, &node.key, Some(node.safe), &cfg).await;
+        let Ok(Preparation::Order(unsent)) = prepared else {
+            panic!("expected an order to send");
+        };
+        let order = unsent.order();
+        assert!(node.sent().is_empty());
+
+        let _pending = unsent.send().await.unwrap();
+        let ledger = node.ledger.lock().unwrap();
+        let sent = createOrderCall::abi_decode(&ledger.sent[0].input).unwrap();
+        assert_eq!(order.sell, ledger.sent[0].value);
+        assert_eq!(order.valid_to, sent.order.validTo);
     }
 
     #[tokio::test]
