@@ -697,7 +697,7 @@ impl Edgli {
         #[cfg(feature = "pix-curvy")]
         let mut pix_deposit_cancel: Option<crate::PixDepositCancel> = None;
         #[cfg(feature = "pix-curvy")]
-        let mut pix_funding: Option<super::strategy::PixFundingPolicy> = None;
+        let mut pix_funding: Option<(super::strategy::PixFundingPolicy, HoprBalance)> = None;
         // Zero unless a funded PIX pool claims part of the Safe from the channels.
         let safe_reserve = crate::safe_policy::SafeReserve::default();
         let (lifecycle_mode, lifecycle_modes) =
@@ -773,7 +773,11 @@ impl Edgli {
                         let held_pool = Arc::new(held_pool);
                         pix_float = Some(PixFloatHandle(Arc::clone(&held_pool)));
                         pix_deposits = Some(hold);
-                        pix_funding = sub_cfg.pool.funding.clone();
+                        pix_funding = sub_cfg
+                            .pool
+                            .funding
+                            .clone()
+                            .map(|policy| (policy, sub_cfg.strategy.price_per_byte));
                         pix_deposit_cancel = Some(deposit_cancel);
                         strategy.build_curvy_with_pool::<_, _, SpecDepositAddress>(
                             held_pool,
@@ -795,6 +799,11 @@ impl Edgli {
         let channel_writes = policy_node.channel_writes();
         // Past its lease the strategy itself gives a write up.
         let settle_within = lifecycle_cfg.concurrency.action_lease_timeout;
+        #[cfg(feature = "pix-curvy")]
+        let (min_open_channels, warm_after) = (
+            lifecycle_cfg.population.min_open_channels,
+            lifecycle_cfg.restart.startup_close_grace_period,
+        );
         let lifecycle = crate::reclaim::supervise_lifecycle(
             lifecycle,
             move |mode| {
@@ -825,24 +834,40 @@ impl Edgli {
         let mut multi_strategy = MultiStrategy::new(strategies);
 
         #[cfg(feature = "pix-curvy")]
-        let safe_policy = pix_funding.map(|policy| {
-            let node = Arc::clone(&node);
-            crate::safe_policy::run_safe_policy(
-                move || {
+        let safe_policy =
+            pix_float
+                .clone()
+                .zip(pix_funding)
+                .map(|(float, (policy, price_per_byte))| {
                     let node = Arc::clone(&node);
-                    async move {
-                        crate::safe_policy::read_safe_view(
-                            hopr_lib::api::node::HasChainApi::chain_api(&*node),
-                            hopr_lib::api::node::HasChainApi::identity(&*node).safe_address,
-                        )
-                        .await
-                    }
-                },
-                policy.top_up,
-                safe_reserve.clone(),
-                lifecycle_mode,
-            )
-        });
+                    crate::safe_policy::run_safe_policy(
+                        move || {
+                            let float = float.clone();
+                            async move { float.available_balance().await }
+                        },
+                        move || {
+                            let node = Arc::clone(&node);
+                            async move {
+                                crate::safe_policy::read_safe_view(
+                                    hopr_lib::api::node::HasChainApi::chain_api(&*node),
+                                    hopr_lib::api::node::HasChainApi::identity(&*node).safe_address,
+                                )
+                                .await
+                            }
+                        },
+                        crate::reclaim::ReclaimLimits {
+                            top_up: policy.top_up,
+                            pool_low_below: crate::safe_policy::pool_low_below(
+                                policy.min_available,
+                                price_per_byte,
+                            ),
+                            min_open_channels,
+                        },
+                        warm_after,
+                        safe_reserve.clone(),
+                        lifecycle_mode,
+                    )
+                });
         // Without a funded pool the channel strategy never needs another config.
         #[cfg(not(feature = "pix-curvy"))]
         drop(lifecycle_mode);

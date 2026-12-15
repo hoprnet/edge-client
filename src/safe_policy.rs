@@ -70,29 +70,61 @@ impl From<SafeReserved> for hopr_chain_connector::errors::ConnectorError {
 #[cfg(feature = "pix-curvy")]
 const MODE_REFRESH: Duration = Duration::from_secs(15);
 
-/// Reserves `top_up` of the Safe for the next PIX pool refill; the returned future then keeps
-/// `mode` at [`next_mode`](crate::reclaim::next_mode) for what `safe_view` reports. Never completes.
+/// The fastest a session is assumed to download: 10 Mbit/s.
 #[cfg(feature = "pix-curvy")]
-pub(crate) fn run_safe_policy<V, VFut, VErr>(
+const MAX_DOWNLOAD_BYTES_PER_SEC: u64 = 1_250_000;
+
+/// From a low pool to its refill: a cold node's wait, a round of closes and the refill retry.
+#[cfg(feature = "pix-curvy")]
+const RECLAIM_LEAD: Duration = Duration::from_secs(14 * 60);
+
+/// The pool balance under which its refill is near: what [`RECLAIM_LEAD`] of download at
+/// [`MAX_DOWNLOAD_BYTES_PER_SEC`] costs above the refill floor.
+#[cfg(feature = "pix-curvy")]
+pub(crate) fn pool_low_below(
+    min_available: HoprBalance,
+    price_per_byte: HoprBalance,
+) -> HoprBalance {
+    min_available + price_per_byte * (MAX_DOWNLOAD_BYTES_PER_SEC * RECLAIM_LEAD.as_secs())
+}
+
+/// Keeps `reserve` at [`reserve_for`](crate::reclaim::reserve_for) and `mode` at
+/// [`next_mode`](crate::reclaim::next_mode) for what `pool_balance` and `safe_view` report; closes
+/// nothing new until `warm_after`. Never completes.
+#[cfg(feature = "pix-curvy")]
+pub(crate) fn run_safe_policy<P, PFut, PErr, V, VFut, VErr>(
+    pool_balance: P,
     safe_view: V,
-    top_up: HoprBalance,
+    limits: crate::reclaim::ReclaimLimits,
+    warm_after: Duration,
     reserve: SafeReserve,
     mode: watch::Sender<LifecycleMode>,
 ) -> impl Future<Output = ()>
 where
+    P: Fn() -> PFut,
+    PFut: Future<Output = Result<HoprBalance, PErr>>,
+    PErr: std::fmt::Display,
     V: Fn() -> VFut,
     VFut: Future<Output = Result<crate::reclaim::SafeView, VErr>>,
     VErr: std::fmt::Display,
 {
-    use crate::reclaim::next_mode;
+    use crate::reclaim::{next_mode, reclaim_floor, reserve_for};
 
-    // Whole even with a full pool: closing channels for a refill can outlast the pool.
-    reserve.set(top_up);
+    // The channel strategy reads the Safe as soon as it starts, before the pool has been read.
+    reserve.set(limits.top_up);
     async move {
+        let started = tokio::time::Instant::now();
         let mut ticks = tokio::time::interval(MODE_REFRESH);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut pool = None;
         loop {
             ticks.tick().await;
+            match pool_balance().await {
+                Ok(balance) => pool = Some(balance),
+                Err(error) => {
+                    tracing::debug!(%error, "PIX pool balance unreadable; last reading kept");
+                }
+            }
             let view = match safe_view().await {
                 Ok(view) => view,
                 Err(error) => {
@@ -100,14 +132,24 @@ where
                     continue;
                 }
             };
+            let warm = started.elapsed() >= warm_after;
+            let floor = pool.and_then(|pool| reclaim_floor(pool, &limits, warm));
             let current = *mode.borrow();
-            let next = next_mode(current, top_up, &view);
+            let next = next_mode(current, limits.top_up, &view, floor);
+            let reserved = reserve_for(pool, &limits, next, view.open.len());
+            if reserve.get() != reserved {
+                tracing::info!(
+                    pool = ?pool, %reserved, open = view.open.len(),
+                    "Safe reserve for the PIX pool refill changed"
+                );
+                reserve.set(reserved);
+            }
             if next == current {
                 continue;
             }
             tracing::info!(
-                safe = %view.safe, closing = %view.closing, open = view.open.len(),
-                %top_up, ?current, ?next,
+                pool = ?pool, safe = %view.safe, closing = %view.closing, open = view.open.len(),
+                top_up = %limits.top_up, ?current, ?next,
                 "channel mode changed for the PIX pool refill"
             );
             mode.send_replace(next);
@@ -882,10 +924,27 @@ mod tests {
         }
     }
 
-    /// Runs the policy for a top-up of 35 over `views`, one per Safe read; returns the reserve and mode.
+    /// Top-up 35.35, low pool below 15.45, channel minimum 5, in hundredths of a wxHOPR.
+    #[cfg(feature = "pix-curvy")]
+    fn limits() -> crate::reclaim::ReclaimLimits {
+        crate::reclaim::ReclaimLimits {
+            top_up: HoprBalance::new_base(3535),
+            pool_low_below: HoprBalance::new_base(1545),
+            min_open_channels: 5,
+        }
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    type Reading = (
+        Result<u64, &'static str>,
+        Result<crate::reclaim::SafeView, &'static str>,
+    );
+
+    /// Runs the policy over `readings`, one pool balance and Safe view per tick; returns the reserve and mode.
     #[cfg(feature = "pix-curvy")]
     fn run_policy(
-        views: Vec<Result<crate::reclaim::SafeView, &'static str>>,
+        readings: Vec<Reading>,
+        warm_after: Duration,
     ) -> (
         SafeReserve,
         tokio::sync::watch::Receiver<crate::reclaim::LifecycleMode>,
@@ -893,33 +952,114 @@ mod tests {
     ) {
         let reserve = SafeReserve::default();
         let (mode, modes) = tokio::sync::watch::channel(crate::reclaim::LifecycleMode::Normal);
+        let (pools, views): (Vec<_>, Vec<_>) = readings.into_iter().unzip();
+        let pools = Mutex::new(pools.into_iter());
         let views = Mutex::new(views.into_iter());
         let policy = run_safe_policy(
+            move || {
+                let pool = pools.lock().expect("pools").next().expect("a read");
+                std::future::ready(pool.map(HoprBalance::new_base))
+            },
             move || std::future::ready(views.lock().expect("views").next().expect("a read")),
-            HoprBalance::new_base(35),
+            limits(),
+            warm_after,
             reserve.clone(),
             mode,
         );
         assert_eq!(
             reserve.get(),
-            HoprBalance::new_base(35),
+            limits().top_up,
             "a whole top-up before the first read"
         );
         (reserve, modes, tokio::spawn(policy))
     }
 
+    /// The Safe and channels of the 2026-12-15 report: 3.51 wxHOPR and four channels.
+    #[cfg(feature = "pix-curvy")]
+    fn short_safe_below_the_channel_minimum() -> crate::reclaim::SafeView {
+        safe_view(351, &[1250, 1500, 1500, 1500], 0)
+    }
+
     #[cfg(feature = "pix-curvy")]
     #[tokio::test(start_paused = true)]
-    async fn a_whole_top_up_stays_reserved_whatever_the_safe_holds() {
-        let (reserve, modes, policy) = run_policy(vec![
-            Ok(safe_view(100, &[10, 20], 0)),
-            Ok(safe_view(5, &[10, 20], 0)),
-        ]);
+    async fn a_pool_holding_a_top_up_reserves_and_closes_nothing() {
+        let (reserve, modes, policy) = run_policy(
+            vec![(Ok(6418), Ok(short_safe_below_the_channel_minimum()))],
+            Duration::ZERO,
+        );
         tokio::time::sleep(MODE_REFRESH / 2).await;
-        assert_eq!(reserve.get(), HoprBalance::new_base(35));
+        assert_eq!(reserve.get(), HoprBalance::zero());
         assert_eq!(*modes.borrow(), crate::reclaim::LifecycleMode::Normal);
+        policy.abort();
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[tokio::test(start_paused = true)]
+    async fn the_reserve_is_lent_below_the_channel_minimum_until_the_refill_is_near() {
+        use crate::reclaim::LifecycleMode;
+
+        let (reserve, modes, policy) = run_policy(
+            vec![
+                (Ok(3000), Ok(short_safe_below_the_channel_minimum())),
+                (Ok(1000), Ok(short_safe_below_the_channel_minimum())),
+            ],
+            Duration::ZERO,
+        );
+        tokio::time::sleep(MODE_REFRESH / 2).await;
+        assert_eq!(reserve.get(), HoprBalance::zero());
+        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
         tokio::time::sleep(MODE_REFRESH).await;
-        assert_eq!(reserve.get(), HoprBalance::new_base(35));
+        assert_eq!(reserve.get(), limits().top_up);
+        assert_eq!(*modes.borrow(), LifecycleMode::Reclaim { keep: 1 });
+        policy.abort();
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[tokio::test(start_paused = true)]
+    async fn channels_above_the_minimum_are_reclaimed_before_the_refill_is_near() {
+        use crate::reclaim::LifecycleMode;
+
+        let (reserve, modes, policy) = run_policy(
+            vec![
+                (Ok(4100), Ok(safe_view(500, &[1500; 8], 0))),
+                (Ok(3000), Ok(safe_view(500, &[1500; 8], 0))),
+                (Ok(3000), Ok(safe_view(500, &[1500; 5], 0))),
+            ],
+            Duration::ZERO,
+        );
+        tokio::time::sleep(MODE_REFRESH / 2).await;
+        assert_eq!(reserve.get(), HoprBalance::zero());
+        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(reserve.get(), limits().top_up);
+        assert_eq!(*modes.borrow(), LifecycleMode::Reclaim { keep: 5 });
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(
+            reserve.get(),
+            limits().top_up,
+            "at the minimum nothing is lent"
+        );
+        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
+        policy.abort();
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[tokio::test(start_paused = true)]
+    async fn a_cold_node_closes_nothing_new() {
+        use crate::reclaim::LifecycleMode;
+
+        let (reserve, modes, policy) = run_policy(
+            vec![
+                (Ok(1000), Ok(short_safe_below_the_channel_minimum())),
+                (Ok(1000), Ok(short_safe_below_the_channel_minimum())),
+            ],
+            MODE_REFRESH,
+        );
+        tokio::time::sleep(MODE_REFRESH / 2).await;
+        assert_eq!(reserve.get(), limits().top_up);
+        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(*modes.borrow(), LifecycleMode::Reclaim { keep: 1 });
         policy.abort();
     }
 
@@ -928,12 +1068,16 @@ mod tests {
     async fn a_short_safe_reclaims_channels_until_their_stake_is_in() {
         use crate::reclaim::LifecycleMode;
 
-        let (_, modes, policy) = run_policy(vec![
-            Ok(safe_view(5, &[10, 20, 30], 0)),
-            Ok(safe_view(5, &[30], 30)),
-            Err("down"),
-            Ok(safe_view(35, &[30], 0)),
-        ]);
+        let (_, modes, policy) = run_policy(
+            vec![
+                (Ok(1000), Ok(safe_view(500, &[1000, 2000, 3000], 0))),
+                (Ok(1000), Ok(safe_view(500, &[3000], 3000))),
+                (Ok(1000), Err("down")),
+                (Ok(4500), Ok(safe_view(500, &[3000], 3000))),
+                (Ok(4500), Ok(safe_view(3535, &[3000], 0))),
+            ],
+            Duration::ZERO,
+        );
         tokio::time::sleep(MODE_REFRESH / 2).await;
         assert_eq!(*modes.borrow(), LifecycleMode::Reclaim { keep: 1 });
         tokio::time::sleep(MODE_REFRESH).await;
@@ -949,8 +1093,52 @@ mod tests {
             "a failed read keeps the mode"
         );
         tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(
+            *modes.borrow(),
+            LifecycleMode::Reclaim { keep: 1 },
+            "a refill does not cut the round"
+        );
+        tokio::time::sleep(MODE_REFRESH).await;
         assert_eq!(*modes.borrow(), LifecycleMode::Normal);
         policy.abort();
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_pool_keeps_its_last_reading() {
+        use crate::reclaim::LifecycleMode;
+
+        let (reserve, modes, policy) = run_policy(
+            vec![
+                (Err("down"), Ok(short_safe_below_the_channel_minimum())),
+                (Ok(6418), Ok(short_safe_below_the_channel_minimum())),
+                (Err("down"), Ok(short_safe_below_the_channel_minimum())),
+            ],
+            Duration::ZERO,
+        );
+        tokio::time::sleep(MODE_REFRESH / 2).await;
+        assert_eq!(reserve.get(), limits().top_up, "never read: reserved");
+        assert_eq!(
+            *modes.borrow(),
+            LifecycleMode::Normal,
+            "never read: nothing closed"
+        );
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(reserve.get(), HoprBalance::zero());
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(reserve.get(), HoprBalance::zero());
+        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
+        policy.abort();
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_low_pool_leaves_two_deposits_at_the_production_price() -> anyhow::Result<()> {
+        let low_below = pool_low_below("6 wxHOPR".parse()?, "0.000000009 wxHOPR".parse()?);
+        assert_eq!(low_below, "15.45 wxHOPR".parse()?);
+        let deposit: HoprBalance = "5.941444608 wxHOPR".parse()?;
+        assert!(low_below >= deposit + deposit);
+        Ok(())
     }
 
     #[cfg(feature = "pix-curvy")]
