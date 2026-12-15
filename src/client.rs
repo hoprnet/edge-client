@@ -697,14 +697,16 @@ impl Edgli {
         #[cfg(feature = "pix-curvy")]
         let mut pix_deposit_cancel: Option<crate::PixDepositCancel> = None;
         #[cfg(feature = "pix-curvy")]
-        let mut pix_funding: Option<super::strategy::PixFundingPolicy> = None;
+        let mut pix_funding: Option<(super::strategy::PixFundingPolicy, bool)> = None;
         // Zero unless a funded PIX pool claims part of the Safe from the channels.
         let safe_reserve = crate::safe_policy::SafeReserve::default();
+        let channel_freeze = crate::safe_policy::ChannelFreeze::default();
         let (lifecycle_mode, lifecycle_modes) =
             tokio::sync::watch::channel(crate::reclaim::LifecycleMode::Normal);
         let policy_node = Arc::new(crate::safe_policy::PolicyNode::new(
             Arc::clone(&node),
             safe_reserve.clone(),
+            channel_freeze.clone(),
             lifecycle_modes.clone(),
         ));
         cfg.validate()?;
@@ -773,7 +775,11 @@ impl Edgli {
                         let held_pool = Arc::new(held_pool);
                         pix_float = Some(PixFloatHandle(Arc::clone(&held_pool)));
                         pix_deposits = Some(hold);
-                        pix_funding = sub_cfg.pool.funding.clone();
+                        pix_funding = sub_cfg
+                            .pool
+                            .funding
+                            .clone()
+                            .map(|policy| (policy, sub_cfg.pool.reclaim_channels));
                         pix_deposit_cancel = Some(deposit_cancel);
                         strategy.build_curvy_with_pool::<_, _, SpecDepositAddress>(
                             held_pool,
@@ -795,6 +801,12 @@ impl Edgli {
         let channel_writes = policy_node.channel_writes();
         // Past its lease the strategy itself gives a write up.
         let settle_within = lifecycle_cfg.concurrency.action_lease_timeout;
+        #[cfg(feature = "pix-curvy")]
+        let (channel_funding, target_open_channels, warm_after) = (
+            lifecycle_cfg.funding.clone(),
+            lifecycle_cfg.population.target_open_channels,
+            lifecycle_cfg.restart.startup_close_grace_period,
+        );
         let lifecycle = crate::reclaim::supervise_lifecycle(
             lifecycle,
             move |mode| {
@@ -825,21 +837,31 @@ impl Edgli {
         let mut multi_strategy = MultiStrategy::new(strategies);
 
         #[cfg(feature = "pix-curvy")]
-        let safe_policy = pix_funding.map(|policy| {
+        let safe_policy = pix_funding.map(|(policy, reclaim)| {
             let node = Arc::clone(&node);
+            let kept = crate::safe_policy::KeptFromData {
+                funding: channel_funding,
+                target_open_channels,
+                top_up: policy.top_up,
+            };
             crate::safe_policy::run_safe_policy(
                 move || {
                     let node = Arc::clone(&node);
+                    let kept = kept.clone();
                     async move {
                         crate::safe_policy::read_safe_view(
                             hopr_lib::api::node::HasChainApi::chain_api(&*node),
                             hopr_lib::api::node::HasChainApi::identity(&*node).safe_address,
+                            &kept,
                         )
                         .await
                     }
                 },
                 policy.top_up,
+                reclaim,
+                warm_after,
                 safe_reserve.clone(),
+                channel_freeze.clone(),
                 lifecycle_mode,
             )
         });
@@ -872,6 +894,7 @@ impl Edgli {
             #[cfg(feature = "pix-curvy")]
             pix_deposit_cancel,
             safe_reserve,
+            channel_freeze,
         })
     }
 }
@@ -936,6 +959,8 @@ pub struct ReactorHandle {
     pub pix_deposit_cancel: Option<crate::PixDepositCancel>,
     /// What the PIX pool's next refill keeps of the Safe; the channel-lifecycle strategy sees and spends only the rest.
     pub safe_reserve: crate::safe_policy::SafeReserve,
+    /// Set by the embedder to stop every channel open, top-up and new close.
+    pub channel_freeze: crate::safe_policy::ChannelFreeze,
 }
 
 /// The mixer config an edge node runs with: the Poisson engine with a 1 ms hard delay bound.

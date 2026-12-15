@@ -108,7 +108,7 @@ pub use hopr_strategy::pix::strategy::PixDepositCancel;
 #[cfg(feature = "pix-curvy")]
 pub use pix_hold::PixDepositHold;
 #[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
-pub use safe_policy::SafeReserve;
+pub use safe_policy::{ChannelFreeze, SafeReserve};
 pub use traits::{EdgeNodeApi, NodeBalances};
 
 // Re-export types that appear in EdgeNodeApi method signatures so consumers

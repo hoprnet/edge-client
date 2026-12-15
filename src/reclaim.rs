@@ -62,15 +62,33 @@ pub(crate) fn lifecycle_config(
     cfg
 }
 
-/// What the Safe and the node's outgoing channels hold.
+/// What the Safe, the node and its outgoing channels hold.
 #[cfg(feature = "pix-curvy")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SafeView {
     pub safe: HoprBalance,
+    /// wxHOPR on the node's own address; the embedder moves it into the Safe.
+    pub node: HoprBalance,
     /// Balances of the open outgoing channels.
     pub open: Vec<HoprBalance>,
     /// Stake in outgoing channels already closing, on its way back to the Safe.
     pub closing: HoprBalance,
+    /// What buys no data: one top-up and the opening stake of every target channel.
+    ///
+    /// A refill is a whole top-up; the one kept here is what the last may take past the data funds.
+    pub kept_from_data: HoprBalance,
+}
+
+#[cfg(feature = "pix-curvy")]
+impl SafeView {
+    /// Data funds held outside the PIX pool; `-` saturates.
+    ///
+    /// The pool holds less than all the data funds exactly when this is not zero, so the pool
+    /// itself need not be read.
+    pub(crate) fn data_funds_outside_pool(&self) -> HoprBalance {
+        let open: HoprBalance = self.open.iter().copied().sum();
+        self.safe + self.node + open + self.closing - self.kept_from_data
+    }
 }
 
 /// How many of `open` channels to keep so the rest cover `need` whichever ones close.
@@ -92,26 +110,60 @@ pub(crate) fn channels_to_keep(open: &[HoprBalance], need: HoprBalance) -> usize
     open.len().saturating_sub(closed).max(1)
 }
 
+/// How few channels a reclaim may leave; `None` starts no reclaim.
+///
+/// A pool holding all the data funds needs no refill, and nothing new closes on a node too young
+/// to rank its channels.
+#[cfg(feature = "pix-curvy")]
+pub(crate) fn reclaim_floor(view: &SafeView, warm: bool) -> Option<usize> {
+    if view.data_funds_outside_pool().is_zero() {
+        None
+    } else if !warm {
+        Some(usize::MAX)
+    } else {
+        Some(1)
+    }
+}
+
+/// The Safe wxHOPR kept from the channels: none once the pool holds all the data funds.
+#[cfg(feature = "pix-curvy")]
+pub(crate) fn reserve_for(view: &SafeView, top_up: HoprBalance) -> HoprBalance {
+    if view.data_funds_outside_pool().is_zero() {
+        HoprBalance::zero()
+    } else {
+        top_up
+    }
+}
+
 /// The mode for a Safe that has to hold `top_up` for the next PIX pool refill.
 ///
-/// Reclaims while the Safe is short of it: closes enough channels to cover it together with the
-/// stake already closing, then waits for that stake. Normal once the Safe holds a top-up or nothing
-/// is closing and nothing is left to close.
+/// Reclaims while the Safe is short of it: closes enough channels above `floor` to cover it
+/// together with the stake already closing, then waits for that stake. Normal once the Safe holds
+/// a top-up or nothing is closing and nothing is left to close. Without a `floor` no reclaim
+/// starts, and one already running closes nothing more: it only waits for the stake closing.
 #[cfg(feature = "pix-curvy")]
 pub(crate) fn next_mode(
     current: LifecycleMode,
     top_up: HoprBalance,
     view: &SafeView,
+    floor: Option<usize>,
 ) -> LifecycleMode {
     if view.safe >= top_up {
         return LifecycleMode::Normal;
     }
-    // `-` saturates.
-    let keep = channels_to_keep(&view.open, top_up - (view.safe + view.closing));
-    let keep = match current {
+    let keep = |floor: usize| {
+        // `-` saturates.
+        channels_to_keep(&view.open, top_up - (view.safe + view.closing))
+            .max(floor)
+            .min(view.open.len().max(1))
+    };
+    let keep = match (current, floor) {
+        (LifecycleMode::Normal, None) => return LifecycleMode::Normal,
+        (LifecycleMode::Normal, Some(floor)) => keep(floor),
+        // Closes not sent yet would free stake no refill takes.
+        (LifecycleMode::Reclaim { keep: kept }, None) => kept.max(view.open.len()),
         // Only ever down: a rebuild mid-round would restart the closes it already chose.
-        LifecycleMode::Reclaim { keep: kept } => kept.min(keep),
-        LifecycleMode::Normal => keep,
+        (LifecycleMode::Reclaim { keep: kept }, Some(floor)) => kept.min(keep(floor)),
     };
     if keep < view.open.len() || !view.closing.is_zero() {
         LifecycleMode::Reclaim { keep }
@@ -209,6 +261,16 @@ mod tests {
             safe: wxhopr(safe),
             open: open.iter().copied().map(wxhopr).collect(),
             closing: wxhopr(closing),
+            ..Default::default()
+        }
+    }
+
+    /// A top-up of 35 and eight opening stakes of 15 buy no data.
+    #[cfg(feature = "pix-curvy")]
+    fn sized(view: SafeView) -> SafeView {
+        SafeView {
+            kept_from_data: wxhopr(35 + 8 * 15),
+            ..view
         }
     }
 
@@ -240,8 +302,95 @@ mod tests {
 
     #[cfg(feature = "pix-curvy")]
     #[test]
+    fn the_data_funds_outside_the_pool_are_what_is_held_beyond_the_kept_share() {
+        let held = SafeView {
+            node: wxhopr(3),
+            ..sized(view(20, &[19; 8], 10))
+        };
+        assert_eq!(held.data_funds_outside_pool(), wxhopr(30));
+        assert_eq!(
+            sized(view(35, &[15; 8], 0)).data_funds_outside_pool(),
+            HoprBalance::zero()
+        );
+        assert_eq!(
+            sized(view(4, &[15; 4], 0)).data_funds_outside_pool(),
+            HoprBalance::zero(),
+            "saturates"
+        );
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn the_reclaim_floor_follows_the_data_funds_and_the_nodes_age() {
+        let all_in_the_pool = sized(view(4, &[15; 8], 0));
+        assert_eq!(reclaim_floor(&all_in_the_pool, true), None);
+        assert_eq!(reclaim_floor(&all_in_the_pool, false), None);
+
+        let some_in_channels = sized(view(20, &[19; 8], 0));
+        assert_eq!(reclaim_floor(&some_in_channels, true), Some(1));
+        assert_eq!(reclaim_floor(&some_in_channels, false), Some(usize::MAX));
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn the_reserve_follows_the_data_funds() {
+        assert_eq!(
+            reserve_for(&sized(view(4, &[15; 8], 0)), wxhopr(35)),
+            HoprBalance::zero()
+        );
+        assert_eq!(
+            reserve_for(&sized(view(20, &[19; 8], 0)), wxhopr(35)),
+            wxhopr(35)
+        );
+        assert_eq!(
+            reserve_for(&sized(view(36, &[15; 8], 0)), wxhopr(35)),
+            wxhopr(35),
+            "a Safe holding more than the top-up"
+        );
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn without_a_floor_no_reclaim_starts() {
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(5, &[20, 30], 30),
+            None,
+        );
+        assert_eq!(mode, LifecycleMode::Normal);
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_cold_node_only_finishes_the_closes_already_out() {
+        let cold = Some(usize::MAX);
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(5, &[10, 20], 0),
+            cold,
+        );
+        assert_eq!(mode, LifecycleMode::Normal);
+
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(5, &[10, 20], 10),
+            cold,
+        );
+        assert_eq!(mode, LifecycleMode::Reclaim { keep: 2 });
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
     fn a_safe_holding_a_top_up_closes_nothing() {
-        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &view(35, &[5, 9, 12], 0));
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(35, &[5, 9, 12], 0),
+            Some(1),
+        );
         assert_eq!(mode, LifecycleMode::Normal);
     }
 
@@ -253,6 +402,7 @@ mod tests {
             LifecycleMode::Normal,
             wxhopr(35),
             &view(10, &[5, 9, 12, 30], 0),
+            Some(1),
         );
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 1 });
 
@@ -261,6 +411,7 @@ mod tests {
             LifecycleMode::Normal,
             wxhopr(35),
             &view(30, &[5, 9, 12, 30], 0),
+            Some(1),
         );
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 3 });
     }
@@ -273,6 +424,7 @@ mod tests {
             LifecycleMode::Normal,
             wxhopr(35),
             &view(10, &[5, 9, 12, 30], 20),
+            Some(1),
         );
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 3 });
     }
@@ -280,7 +432,12 @@ mod tests {
     #[cfg(feature = "pix-curvy")]
     #[test]
     fn a_single_channel_is_never_reclaimed() {
-        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &view(0, &[50], 0));
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(0, &[50], 0),
+            Some(1),
+        );
         assert_eq!(mode, LifecycleMode::Normal);
     }
 
@@ -292,6 +449,7 @@ mod tests {
             LifecycleMode::Reclaim { keep: 1 },
             wxhopr(35),
             &view(5, &[20, 30, 40], 14),
+            Some(1),
         );
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 1 });
     }
@@ -303,32 +461,70 @@ mod tests {
             LifecycleMode::Normal,
             wxhopr(35),
             &view(8, &[10, 15, 15, 15, 15, 15], 0),
+            Some(1),
         );
         assert_eq!(round, LifecycleMode::Reclaim { keep: 3 });
 
         // Two closes are out, 8 + 25 is still short: the third is still owed.
-        let mode = next_mode(round, wxhopr(35), &view(8, &[15, 15, 15, 15], 25));
+        let mode = next_mode(round, wxhopr(35), &view(8, &[15, 15, 15, 15], 25), Some(1));
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 3 });
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_round_whose_gate_closed_sends_no_more_closes() {
+        let round = LifecycleMode::Reclaim { keep: 3 };
+        let mode = next_mode(round, wxhopr(35), &view(8, &[15; 4], 25), None);
+        assert_eq!(
+            mode,
+            LifecycleMode::Reclaim { keep: 4 },
+            "the fourth channel stays, the stake closing is awaited"
+        );
+
+        let mode = next_mode(round, wxhopr(35), &view(8, &[15; 4], 0), None);
+        assert_eq!(mode, LifecycleMode::Normal);
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_whole_refill_through_an_open_gate_leaves_the_opening_stakes_outside_the_pool() {
+        // 2 of data funds outside the pool, yet the refill takes a whole top-up of 35.
+        let before = sized(view(5, &[19; 8], 0));
+        assert_eq!(before.data_funds_outside_pool(), wxhopr(2));
+        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &before, Some(1));
+        assert_eq!(mode, LifecycleMode::Reclaim { keep: 6 });
+
+        // Two channels closed into the Safe, one top-up moved to the pool.
+        let after = sized(view(5 + 2 * 19 - 35, &[19; 6], 0));
+        let outside: HoprBalance = after.safe + after.open.iter().copied().sum::<HoprBalance>();
+        assert!(outside >= wxhopr(8 * 15));
+        assert_eq!(reserve_for(&after, wxhopr(35)), HoprBalance::zero());
+        assert_eq!(reclaim_floor(&after, true), None);
     }
 
     #[cfg(feature = "pix-curvy")]
     #[test]
     fn reclaiming_lasts_until_the_stake_is_in_the_safe() {
         let reclaiming = LifecycleMode::Reclaim { keep: 2 };
-        let mode = next_mode(reclaiming, wxhopr(35), &view(10, &[20, 30], 25));
+        let mode = next_mode(reclaiming, wxhopr(35), &view(10, &[20, 30], 25), Some(1));
         assert_eq!(
             mode, reclaiming,
             "closing stake covers it, but is not in yet"
         );
 
-        let mode = next_mode(reclaiming, wxhopr(35), &view(35, &[20, 30], 0));
+        let mode = next_mode(reclaiming, wxhopr(35), &view(35, &[20, 30], 0), Some(1));
         assert_eq!(mode, LifecycleMode::Normal);
     }
 
     #[cfg(feature = "pix-curvy")]
     #[test]
     fn stake_closing_into_a_short_safe_is_reclaimed_after_a_restart() {
-        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &view(5, &[20, 30], 30));
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(5, &[20, 30], 30),
+            Some(1),
+        );
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 2 });
     }
 
@@ -339,6 +535,7 @@ mod tests {
             LifecycleMode::Reclaim { keep: 1 },
             wxhopr(35),
             &view(5, &[50], 0),
+            Some(1),
         );
         assert_eq!(mode, LifecycleMode::Normal);
     }
