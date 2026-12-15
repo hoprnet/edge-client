@@ -92,26 +92,87 @@ pub(crate) fn channels_to_keep(open: &[HoprBalance], need: HoprBalance) -> usize
     open.len().saturating_sub(closed).max(1)
 }
 
+/// What bounds a reclaim: the pool levels that start one and the channels it leaves open.
+#[cfg(feature = "pix-curvy")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReclaimLimits {
+    pub top_up: HoprBalance,
+    /// A pool below this is about to need its refill.
+    pub pool_low_below: HoprBalance,
+    pub min_open_channels: usize,
+}
+
+/// How few channels a reclaim may leave for a pool holding `pool`; `None` starts no reclaim.
+///
+/// A pool holding a top-up needs none. Below that the channel minimum is kept until the refill
+/// is near, and nothing new closes on a node too young to rank its channels.
+#[cfg(feature = "pix-curvy")]
+pub(crate) fn reclaim_floor(
+    pool: HoprBalance,
+    limits: &ReclaimLimits,
+    warm: bool,
+) -> Option<usize> {
+    if pool >= limits.top_up {
+        None
+    } else if !warm {
+        Some(usize::MAX)
+    } else if pool >= limits.pool_low_below {
+        Some(limits.min_open_channels)
+    } else {
+        Some(1)
+    }
+}
+
+/// The Safe wxHOPR kept from the channels: none while the pool holds a top-up, and none while a
+/// node below its channel minimum can still open some before the refill is near.
+#[cfg(feature = "pix-curvy")]
+pub(crate) fn reserve_for(
+    pool: Option<HoprBalance>,
+    limits: &ReclaimLimits,
+    mode: LifecycleMode,
+    open: usize,
+) -> HoprBalance {
+    match pool {
+        Some(pool) if pool >= limits.top_up => HoprBalance::zero(),
+        Some(pool)
+            if pool >= limits.pool_low_below
+                && mode == LifecycleMode::Normal
+                && open < limits.min_open_channels =>
+        {
+            HoprBalance::zero()
+        }
+        _ => limits.top_up,
+    }
+}
+
 /// The mode for a Safe that has to hold `top_up` for the next PIX pool refill.
 ///
-/// Reclaims while the Safe is short of it: closes enough channels to cover it together with the
-/// stake already closing, then waits for that stake. Normal once the Safe holds a top-up or nothing
-/// is closing and nothing is left to close.
+/// Reclaims while the Safe is short of it: closes enough channels above `floor` to cover it
+/// together with the stake already closing, then waits for that stake. Normal once the Safe holds
+/// a top-up or nothing is closing and nothing is left to close. Without a `floor` no reclaim
+/// starts, and one already running closes nothing more.
 #[cfg(feature = "pix-curvy")]
 pub(crate) fn next_mode(
     current: LifecycleMode,
     top_up: HoprBalance,
     view: &SafeView,
+    floor: Option<usize>,
 ) -> LifecycleMode {
     if view.safe >= top_up {
         return LifecycleMode::Normal;
     }
-    // `-` saturates.
-    let keep = channels_to_keep(&view.open, top_up - (view.safe + view.closing));
-    let keep = match current {
+    let keep = |floor: usize| {
+        // `-` saturates.
+        channels_to_keep(&view.open, top_up - (view.safe + view.closing))
+            .max(floor)
+            .min(view.open.len().max(1))
+    };
+    let keep = match (current, floor) {
+        (LifecycleMode::Normal, None) => return LifecycleMode::Normal,
+        (LifecycleMode::Normal, Some(floor)) => keep(floor),
+        (LifecycleMode::Reclaim { keep: kept }, None) => kept,
         // Only ever down: a rebuild mid-round would restart the closes it already chose.
-        LifecycleMode::Reclaim { keep: kept } => kept.min(keep),
-        LifecycleMode::Normal => keep,
+        (LifecycleMode::Reclaim { keep: kept }, Some(floor)) => kept.min(keep(floor)),
     };
     if keep < view.open.len() || !view.closing.is_zero() {
         LifecycleMode::Reclaim { keep }
@@ -239,9 +300,124 @@ mod tests {
     }
 
     #[cfg(feature = "pix-curvy")]
+    fn limits() -> ReclaimLimits {
+        ReclaimLimits {
+            top_up: HoprBalance::new_base(35),
+            pool_low_below: HoprBalance::new_base(15),
+            min_open_channels: 5,
+        }
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn the_reclaim_floor_follows_the_pool_and_the_nodes_age() {
+        assert_eq!(reclaim_floor(wxhopr(35), &limits(), true), None);
+        assert_eq!(reclaim_floor(wxhopr(34), &limits(), true), Some(5));
+        assert_eq!(reclaim_floor(wxhopr(15), &limits(), true), Some(5));
+        assert_eq!(reclaim_floor(wxhopr(14), &limits(), true), Some(1));
+        assert_eq!(
+            reclaim_floor(wxhopr(14), &limits(), false),
+            Some(usize::MAX)
+        );
+        assert_eq!(reclaim_floor(wxhopr(35), &limits(), false), None);
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn the_reserve_follows_the_pool_and_the_channel_minimum() {
+        let reclaiming = LifecycleMode::Reclaim { keep: 1 };
+        for (pool, mode, open, reserved) in [
+            (Some(35), LifecycleMode::Normal, 8, 0),
+            (Some(34), LifecycleMode::Normal, 8, 35),
+            (Some(34), LifecycleMode::Normal, 5, 35),
+            (Some(34), LifecycleMode::Normal, 4, 0),
+            (Some(34), reclaiming, 4, 35),
+            (Some(14), LifecycleMode::Normal, 4, 35),
+            (None, LifecycleMode::Normal, 4, 35),
+        ] {
+            assert_eq!(
+                reserve_for(pool.map(wxhopr), &limits(), mode, open),
+                wxhopr(reserved),
+                "pool {pool:?}, {mode:?}, {open} open"
+            );
+        }
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_reclaim_keeps_its_floor() {
+        let eight = view(4, &[15; 8], 0);
+        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &eight, Some(5));
+        assert_eq!(mode, LifecycleMode::Reclaim { keep: 5 });
+
+        let seven = view(4, &[15; 7], 0);
+        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &seven, Some(5));
+        assert_eq!(
+            mode,
+            LifecycleMode::Reclaim { keep: 5 },
+            "what the floor allows"
+        );
+
+        let at_the_floor = view(4, &[15; 5], 0);
+        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &at_the_floor, Some(5));
+        assert_eq!(mode, LifecycleMode::Normal);
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_round_goes_below_its_floor_only_once_the_floor_drops() {
+        let round = LifecycleMode::Reclaim { keep: 5 };
+        let short = view(5, &[15; 5], 15);
+        assert_eq!(next_mode(round, wxhopr(35), &short, Some(5)), round);
+        assert_eq!(next_mode(round, wxhopr(35), &short, None), round);
+        assert_eq!(
+            next_mode(round, wxhopr(35), &short, Some(1)),
+            LifecycleMode::Reclaim { keep: 4 }
+        );
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn without_a_floor_no_reclaim_starts() {
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(5, &[20, 30], 30),
+            None,
+        );
+        assert_eq!(mode, LifecycleMode::Normal);
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_cold_node_only_finishes_the_closes_already_out() {
+        let cold = Some(usize::MAX);
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(5, &[10, 20], 0),
+            cold,
+        );
+        assert_eq!(mode, LifecycleMode::Normal);
+
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(5, &[10, 20], 10),
+            cold,
+        );
+        assert_eq!(mode, LifecycleMode::Reclaim { keep: 2 });
+    }
+
+    #[cfg(feature = "pix-curvy")]
     #[test]
     fn a_safe_holding_a_top_up_closes_nothing() {
-        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &view(35, &[5, 9, 12], 0));
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(35, &[5, 9, 12], 0),
+            Some(1),
+        );
         assert_eq!(mode, LifecycleMode::Normal);
     }
 
@@ -253,6 +429,7 @@ mod tests {
             LifecycleMode::Normal,
             wxhopr(35),
             &view(10, &[5, 9, 12, 30], 0),
+            Some(1),
         );
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 1 });
 
@@ -261,6 +438,7 @@ mod tests {
             LifecycleMode::Normal,
             wxhopr(35),
             &view(30, &[5, 9, 12, 30], 0),
+            Some(1),
         );
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 3 });
     }
@@ -273,6 +451,7 @@ mod tests {
             LifecycleMode::Normal,
             wxhopr(35),
             &view(10, &[5, 9, 12, 30], 20),
+            Some(1),
         );
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 3 });
     }
@@ -280,7 +459,12 @@ mod tests {
     #[cfg(feature = "pix-curvy")]
     #[test]
     fn a_single_channel_is_never_reclaimed() {
-        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &view(0, &[50], 0));
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(0, &[50], 0),
+            Some(1),
+        );
         assert_eq!(mode, LifecycleMode::Normal);
     }
 
@@ -292,6 +476,7 @@ mod tests {
             LifecycleMode::Reclaim { keep: 1 },
             wxhopr(35),
             &view(5, &[20, 30, 40], 14),
+            Some(1),
         );
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 1 });
     }
@@ -303,11 +488,12 @@ mod tests {
             LifecycleMode::Normal,
             wxhopr(35),
             &view(8, &[10, 15, 15, 15, 15, 15], 0),
+            Some(1),
         );
         assert_eq!(round, LifecycleMode::Reclaim { keep: 3 });
 
         // Two closes are out, 8 + 25 is still short: the third is still owed.
-        let mode = next_mode(round, wxhopr(35), &view(8, &[15, 15, 15, 15], 25));
+        let mode = next_mode(round, wxhopr(35), &view(8, &[15, 15, 15, 15], 25), Some(1));
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 3 });
     }
 
@@ -315,20 +501,25 @@ mod tests {
     #[test]
     fn reclaiming_lasts_until_the_stake_is_in_the_safe() {
         let reclaiming = LifecycleMode::Reclaim { keep: 2 };
-        let mode = next_mode(reclaiming, wxhopr(35), &view(10, &[20, 30], 25));
+        let mode = next_mode(reclaiming, wxhopr(35), &view(10, &[20, 30], 25), Some(1));
         assert_eq!(
             mode, reclaiming,
             "closing stake covers it, but is not in yet"
         );
 
-        let mode = next_mode(reclaiming, wxhopr(35), &view(35, &[20, 30], 0));
+        let mode = next_mode(reclaiming, wxhopr(35), &view(35, &[20, 30], 0), Some(1));
         assert_eq!(mode, LifecycleMode::Normal);
     }
 
     #[cfg(feature = "pix-curvy")]
     #[test]
     fn stake_closing_into_a_short_safe_is_reclaimed_after_a_restart() {
-        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &view(5, &[20, 30], 30));
+        let mode = next_mode(
+            LifecycleMode::Normal,
+            wxhopr(35),
+            &view(5, &[20, 30], 30),
+            Some(1),
+        );
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 2 });
     }
 
@@ -339,6 +530,7 @@ mod tests {
             LifecycleMode::Reclaim { keep: 1 },
             wxhopr(35),
             &view(5, &[50], 0),
+            Some(1),
         );
         assert_eq!(mode, LifecycleMode::Normal);
     }
