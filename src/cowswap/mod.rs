@@ -204,7 +204,8 @@ pub enum Error {
 }
 
 impl Error {
-    /// A transaction Blokli took may still land after it reports it failed or unconfirmed; any other error sent nothing.
+    /// A transaction Blokli took may still land after it reports it failed or unconfirmed. A `Blokli` error from
+    /// the send itself is not covered: the answer may be lost with the transaction taken. Other errors sent nothing.
     pub fn may_have_landed(&self) -> bool {
         matches!(self, Error::TxFailed { .. })
     }
