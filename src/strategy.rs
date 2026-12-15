@@ -421,6 +421,9 @@ pub struct PixEntryPool {
 
     /// Local address the relayer host resolves to (e.g. a HOPR session listener); requires [`PixCurvySubmission::Relayer`] with a domain and no explicit port.
     pub relayer_via: Option<std::net::SocketAddr>,
+
+    /// Whether channels are closed when the Safe cannot pay a refill the pool needs. Default: on.
+    pub reclaim_channels: bool,
 }
 
 #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
@@ -505,6 +508,7 @@ impl Default for PixEntryPool {
             note_source: PixCurvyNoteSource::Blokli,
             safe_multisend_address: upstream.safe_multisend_address,
             relayer_via: None,
+            reclaim_channels: true,
         }
     }
 }
@@ -561,6 +565,8 @@ impl PixEntryPool {
             safe_multisend_address,
             // Applied to the pool's HTTP client instead, at build time.
             relayer_via: _,
+            // Read by the reactor's Safe policy.
+            reclaim_channels: _,
         } = self.clone();
         let (submission, relayer_url) = submission.to_upstream();
         let (note_source, curvy_indexer_url) = note_source.to_upstream();
@@ -816,6 +822,18 @@ fn channel_stakes(
     let resolved = resolve_funding(&funding, ticket_price, win_prob);
     // Half a round: the opens carry the expected spend, a full round mostly idles in the Safe.
     Ok(resolved.required_safe_balance(sizing.target_open_channels.div_ceil(2), missing_channels))
+}
+
+/// wxHOPR that buys no data: one PIX pool top-up and the opening stake of every target channel.
+pub fn funds_kept_from_data(
+    funding: &FundingConfig,
+    target_open_channels: usize,
+    ticket_price: HoprBalance,
+    win_prob: f64,
+    pix_top_up: HoprBalance,
+) -> HoprBalance {
+    let opening_stake = resolve_funding(funding, ticket_price, win_prob).initial_balance;
+    pix_top_up + opening_stake * target_open_channels as u64
 }
 
 /// Floor of the fund pass's refill: proactive top-ups need per-channel history not available here.
@@ -2142,6 +2160,7 @@ mod tests {
                 ..upstream
             }
         );
+        assert!(PixEntryPool::default().reclaim_channels);
     }
 
     /// Each URL reaches upstream alongside the mode that needs it, and the mode that does not

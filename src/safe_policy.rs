@@ -54,76 +54,72 @@ impl SafeReserve {
     }
 }
 
-/// An open or top-up refused because it would spend the Safe's reserve.
+/// Stops every channel change while set: the embedder has no data funds left to spend.
+///
+/// Clones share one flag. Unset by default.
+#[derive(Clone, Debug, Default)]
+pub struct ChannelFreeze(Arc<std::sync::atomic::AtomicBool>);
+
+impl ChannelFreeze {
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set(&self, frozen: bool) {
+        if self.0.swap(frozen, std::sync::atomic::Ordering::Relaxed) != frozen {
+            tracing::info!(frozen, "channel changes frozen by the embedder");
+        }
+    }
+}
+
+/// A channel write the policy did not let through.
 #[derive(Debug, thiserror::Error)]
-#[error("{SAFE_RESERVED}")]
-pub(crate) struct SafeReserved;
+#[error("{0}")]
+pub(crate) struct Refused(&'static str);
 
 const SAFE_RESERVED: &str = "the Safe's wxHOPR is reserved for the PIX pool refill";
+const CHANNELS_FROZEN: &str = "channel changes are frozen";
 
-impl From<SafeReserved> for hopr_chain_connector::errors::ConnectorError {
-    fn from(_: SafeReserved) -> Self {
-        Self::InvalidState(SAFE_RESERVED)
+impl From<Refused> for hopr_chain_connector::errors::ConnectorError {
+    fn from(refused: Refused) -> Self {
+        Self::InvalidState(refused.0)
     }
 }
 
 #[cfg(feature = "pix-curvy")]
 const MODE_REFRESH: Duration = Duration::from_secs(15);
 
-/// The fastest a session is assumed to download: 10 Mbit/s.
-#[cfg(feature = "pix-curvy")]
-const MAX_DOWNLOAD_BYTES_PER_SEC: u64 = 1_250_000;
-
-/// From a low pool to its refill: a cold node's wait, a round of closes and the refill retry.
-#[cfg(feature = "pix-curvy")]
-const RECLAIM_LEAD: Duration = Duration::from_secs(14 * 60);
-
-/// The pool balance under which its refill is near: what [`RECLAIM_LEAD`] of download at
-/// [`MAX_DOWNLOAD_BYTES_PER_SEC`] costs above the refill floor.
-#[cfg(feature = "pix-curvy")]
-pub(crate) fn pool_low_below(
-    min_available: HoprBalance,
-    price_per_byte: HoprBalance,
-) -> HoprBalance {
-    min_available + price_per_byte * (MAX_DOWNLOAD_BYTES_PER_SEC * RECLAIM_LEAD.as_secs())
-}
-
 /// Keeps `reserve` at [`reserve_for`](crate::reclaim::reserve_for) and `mode` at
-/// [`next_mode`](crate::reclaim::next_mode) for what `pool_balance` and `safe_view` report; closes
-/// nothing new until `warm_after`. Never completes.
+/// [`next_mode`](crate::reclaim::next_mode) for what `safe_view` reports; closes nothing new until
+/// `warm_after`, nothing at all without `reclaim`, and changes nothing while `freeze` is set.
+/// Never completes.
 #[cfg(feature = "pix-curvy")]
-pub(crate) fn run_safe_policy<P, PFut, PErr, V, VFut, VErr>(
-    pool_balance: P,
+pub(crate) fn run_safe_policy<V, VFut, VErr>(
     safe_view: V,
-    limits: crate::reclaim::ReclaimLimits,
+    top_up: HoprBalance,
+    reclaim: bool,
     warm_after: Duration,
     reserve: SafeReserve,
+    freeze: ChannelFreeze,
     mode: watch::Sender<LifecycleMode>,
 ) -> impl Future<Output = ()>
 where
-    P: Fn() -> PFut,
-    PFut: Future<Output = Result<HoprBalance, PErr>>,
-    PErr: std::fmt::Display,
     V: Fn() -> VFut,
     VFut: Future<Output = Result<crate::reclaim::SafeView, VErr>>,
     VErr: std::fmt::Display,
 {
     use crate::reclaim::{next_mode, reclaim_floor, reserve_for};
 
-    // The channel strategy reads the Safe as soon as it starts, before the pool has been read.
-    reserve.set(limits.top_up);
+    // The channel strategy reads the Safe as soon as it starts, before the first view.
+    reserve.set(top_up);
     async move {
         let started = tokio::time::Instant::now();
         let mut ticks = tokio::time::interval(MODE_REFRESH);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut pool = None;
         loop {
             ticks.tick().await;
-            match pool_balance().await {
-                Ok(balance) => pool = Some(balance),
-                Err(error) => {
-                    tracing::debug!(%error, "PIX pool balance unreadable; the last reading is kept, if any");
-                }
+            if freeze.get() {
+                continue;
             }
             let view = match safe_view().await {
                 Ok(view) => view,
@@ -133,13 +129,14 @@ where
                 }
             };
             let warm = started.elapsed() >= warm_after;
-            let floor = pool.and_then(|pool| reclaim_floor(pool, &limits, warm));
+            let floor = reclaim.then(|| reclaim_floor(&view, warm)).flatten();
             let current = *mode.borrow();
-            let next = next_mode(current, limits.top_up, &view, floor);
-            let reserved = reserve_for(pool, &limits, next, view.open.len());
+            let next = next_mode(current, top_up, &view, floor);
+            let reserved = reserve_for(&view, top_up);
+            let outside_pool = view.data_funds_outside_pool();
             if reserve.get() != reserved {
                 tracing::info!(
-                    pool = ?pool, %reserved, open = view.open.len(),
+                    %outside_pool, %reserved, open = view.open.len(),
                     "Safe reserve for the PIX pool refill changed"
                 );
                 reserve.set(reserved);
@@ -148,8 +145,8 @@ where
                 continue;
             }
             tracing::info!(
-                pool = ?pool, safe = %view.safe, closing = %view.closing, open = view.open.len(),
-                top_up = %limits.top_up, ?current, ?next,
+                %outside_pool, safe = %view.safe, closing = %view.closing, open = view.open.len(),
+                %top_up, ?current, ?next,
                 "channel mode changed for the PIX pool refill"
             );
             mode.send_replace(next);
@@ -157,11 +154,21 @@ where
     }
 }
 
-/// What `safe` and the outgoing channels of `chain`'s node hold.
+/// What buys no data, for [`read_safe_view`].
+#[cfg(feature = "pix-curvy")]
+#[derive(Clone, Debug)]
+pub(crate) struct KeptFromData {
+    pub funding: hopr_strategy::channel_lifecycle::FundingConfig,
+    pub target_open_channels: usize,
+    pub top_up: HoprBalance,
+}
+
+/// What `safe`, `chain`'s node and its outgoing channels hold, and the share `kept` buys no data with.
 #[cfg(feature = "pix-curvy")]
 pub(crate) async fn read_safe_view<C>(
     chain: &C,
     safe: Address,
+    kept: &KeptFromData,
 ) -> Result<crate::reclaim::SafeView, C::ChainError>
 where
     C: HoprChainApi + Sync,
@@ -171,6 +178,9 @@ where
     use hopr_lib::api::types::internal::channels::ChannelStatus;
 
     let balance: HoprBalance = chain.balance(safe).await?;
+    let node: HoprBalance = chain.balance(*chain.me()).await?;
+    let ticket_price = chain.minimum_ticket_price().await?;
+    let win_prob = chain.minimum_incoming_ticket_win_prob().await?;
     let selector = ChannelSelector::default()
         .with_source(*chain.me())
         .with_allowed_states(&[
@@ -181,6 +191,14 @@ where
 
     let mut view = crate::reclaim::SafeView {
         safe: balance,
+        node,
+        kept_from_data: crate::strategy::funds_kept_from_data(
+            &kept.funding,
+            kept.target_open_channels,
+            ticket_price,
+            win_prob.as_f64(),
+            kept.top_up,
+        ),
         ..Default::default()
     };
     for channel in channels {
@@ -262,12 +280,14 @@ impl Drop for ChannelWrite {
 }
 
 /// A chain API that hides `reserve` of the Safe's wxHOPR and refuses to spend it; while `mode`
-/// reclaims channels the Safe reads as empty and nothing is spent.
+/// reclaims channels the Safe reads as empty and nothing is spent, and while `freeze` is set no
+/// channel is opened, funded or newly closed.
 #[derive(Clone)]
 pub(crate) struct PolicyChain<C> {
     inner: C,
     safe: Address,
     reserve: SafeReserve,
+    freeze: ChannelFreeze,
     mode: watch::Receiver<LifecycleMode>,
     writes: ChannelWrites,
 }
@@ -277,12 +297,14 @@ impl<C> PolicyChain<C> {
         inner: C,
         safe: Address,
         reserve: SafeReserve,
+        freeze: ChannelFreeze,
         mode: watch::Receiver<LifecycleMode>,
     ) -> Self {
         Self {
             inner,
             safe,
             reserve,
+            freeze,
             mode,
             writes: ChannelWrites::default(),
         }
@@ -296,14 +318,18 @@ impl<C> PolicyChain<C> {
 impl<C> PolicyChain<C>
 where
     C: HoprChainApi + Send + Sync,
-    C::ChainError: From<SafeReserved>,
+    C::ChainError: From<Refused>,
 {
     // One at a time, counting spends not yet confirmed: the Safe doesn't show those.
     async fn admit_spend(&self, amount: HoprBalance) -> Result<ChannelWrite, C::ChainError> {
         let _admitting = self.writes.admitting.lock().await;
+        if self.freeze.get() {
+            tracing::debug!(%amount, "{CHANNELS_FROZEN}: channel spend refused");
+            return Err(Refused(CHANNELS_FROZEN).into());
+        }
         if self.reclaiming() {
             tracing::debug!(%amount, "{SAFE_RESERVED}: channels are being closed for it");
-            return Err(SafeReserved.into());
+            return Err(Refused(SAFE_RESERVED).into());
         }
         if !self.reserve.get().is_zero() {
             let safe: HoprBalance = self.inner.balance(self.safe).await?;
@@ -315,7 +341,7 @@ where
                     %safe, %reserved, %pending, %amount,
                     "{SAFE_RESERVED}: channel spend refused"
                 );
-                return Err(SafeReserved.into());
+                return Err(Refused(SAFE_RESERVED).into());
             }
         }
         Ok(self.writes.begin(amount))
@@ -390,7 +416,7 @@ where
 impl<C> ChainWriteChannelOperations for PolicyChain<C>
 where
     C: HoprChainApi + Send + Sync,
-    C::ChainError: From<SafeReserved>,
+    C::ChainError: From<Refused>,
 {
     type Error = C::ChainError;
 
@@ -416,6 +442,16 @@ where
         &'a self,
         channel_id: &'a ChannelId,
     ) -> Result<BoxFuture<'a, Result<ChainReceipt, Self::Error>>, Self::Error> {
+        // A channel already closing only returns its stake to the Safe.
+        let still_open = || {
+            use hopr_lib::api::types::internal::channels::ChannelStatus;
+            let channel = self.inner.channel_by_id(channel_id).ok().flatten();
+            channel.is_none_or(|channel| channel.status == ChannelStatus::Open)
+        };
+        if self.freeze.get() && still_open() {
+            tracing::debug!(%channel_id, "{CHANNELS_FROZEN}: channel close refused");
+            return Err(Refused(CHANNELS_FROZEN).into());
+        }
         let write = self.writes.begin(HoprBalance::zero());
         Ok(write.until(self.inner.close_channel(channel_id).await?))
     }
@@ -745,12 +781,14 @@ impl<N: HasChainApi> PolicyNode<N> {
     pub(crate) fn new(
         node: Arc<N>,
         reserve: SafeReserve,
+        freeze: ChannelFreeze,
         mode: watch::Receiver<LifecycleMode>,
     ) -> Self {
         let chain = PolicyChain::new(
             node.chain_api().clone(),
             node.identity().safe_address,
             reserve,
+            freeze,
             mode,
         );
         Self { node, chain }
@@ -764,7 +802,7 @@ impl<N: HasChainApi> PolicyNode<N> {
 impl<N> HasChainApi for PolicyNode<N>
 where
     N: HasChainApi,
-    <N::ChainApi as HoprChainApi>::ChainError: From<SafeReserved>,
+    <N::ChainApi as HoprChainApi>::ChainError: From<Refused>,
 {
     type ChainApi = PolicyChain<N::ChainApi>;
     type ChainError = N::ChainError;
@@ -845,8 +883,8 @@ mod tests {
     use hopr_lib::api::types::internal::prelude::{AccountType, generate_channel_id};
     use hopr_lib::api::types::primitive::prelude::{XDai, XDaiBalance};
 
-    impl From<SafeReserved> for TestConnectorError {
-        fn from(e: SafeReserved) -> Self {
+    impl From<Refused> for TestConnectorError {
+        fn from(e: Refused) -> Self {
             anyhow::Error::new(e).into()
         }
     }
@@ -901,7 +939,13 @@ mod tests {
         let connector = create_test_blokli_connector(&key, client, MODULE.into()).await?;
         let reserve = SafeReserve::default();
         reserve.set(HoprBalance::new_base(reserved));
-        let chain = PolicyChain::new(Arc::new(connector), SAFE.into(), reserve, mode);
+        let chain = PolicyChain::new(
+            Arc::new(connector),
+            SAFE.into(),
+            reserve,
+            ChannelFreeze::default(),
+            mode,
+        );
         Ok((chain, generate_channel_id(&me, &PEER.into())))
     }
 
@@ -910,235 +954,194 @@ mod tests {
     }
 
     fn refused<T>(result: Result<T, TestConnectorError>) -> bool {
-        result
-            .err()
-            .is_some_and(|e| e.to_string().contains(SAFE_RESERVED))
+        refused_as(result, SAFE_RESERVED)
     }
 
+    fn refused_as<T>(result: Result<T, TestConnectorError>, reason: &str) -> bool {
+        result.err().is_some_and(|e| e.to_string().contains(reason))
+    }
+
+    /// In hundredths of a wxHOPR: a top-up of 35.35 and eight opening stakes of 15 buy no data.
     #[cfg(feature = "pix-curvy")]
     fn safe_view(safe: u64, open: &[u64], closing: u64) -> crate::reclaim::SafeView {
         crate::reclaim::SafeView {
             safe: HoprBalance::new_base(safe),
             open: open.iter().copied().map(HoprBalance::new_base).collect(),
             closing: HoprBalance::new_base(closing),
-        }
-    }
-
-    /// Top-up 35.35, low pool below 15.45, channel minimum 5, in hundredths of a wxHOPR.
-    #[cfg(feature = "pix-curvy")]
-    fn limits() -> crate::reclaim::ReclaimLimits {
-        crate::reclaim::ReclaimLimits {
-            top_up: HoprBalance::new_base(3535),
-            pool_low_below: HoprBalance::new_base(1545),
-            min_open_channels: 5,
+            kept_from_data: HoprBalance::new_base(3535 + 8 * 1500),
+            ..Default::default()
         }
     }
 
     #[cfg(feature = "pix-curvy")]
-    type Reading = (
-        Result<u64, &'static str>,
-        Result<crate::reclaim::SafeView, &'static str>,
-    );
+    fn top_up() -> HoprBalance {
+        HoprBalance::new_base(3535)
+    }
 
-    /// Runs the policy over `readings`, one pool balance and Safe view per tick; returns the reserve and mode.
+    #[cfg(feature = "pix-curvy")]
+    struct Policy {
+        reserve: SafeReserve,
+        freeze: ChannelFreeze,
+        modes: tokio::sync::watch::Receiver<crate::reclaim::LifecycleMode>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    /// Runs the policy over `views`, one Safe view per tick it is not frozen on.
     #[cfg(feature = "pix-curvy")]
     fn run_policy(
-        readings: Vec<Reading>,
+        views: Vec<Result<crate::reclaim::SafeView, &'static str>>,
+        reclaim: bool,
         warm_after: Duration,
-    ) -> (
-        SafeReserve,
-        tokio::sync::watch::Receiver<crate::reclaim::LifecycleMode>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    ) -> Policy {
         let reserve = SafeReserve::default();
+        let freeze = ChannelFreeze::default();
         let (mode, modes) = tokio::sync::watch::channel(crate::reclaim::LifecycleMode::Normal);
-        let (pools, views): (Vec<_>, Vec<_>) = readings.into_iter().unzip();
-        let pools = Mutex::new(pools.into_iter());
         let views = Mutex::new(views.into_iter());
         let policy = run_safe_policy(
-            move || {
-                let pool = pools.lock().expect("pools").next().expect("a read");
-                std::future::ready(pool.map(HoprBalance::new_base))
-            },
             move || std::future::ready(views.lock().expect("views").next().expect("a read")),
-            limits(),
+            top_up(),
+            reclaim,
             warm_after,
             reserve.clone(),
+            freeze.clone(),
             mode,
         );
         assert_eq!(
             reserve.get(),
-            limits().top_up,
+            top_up(),
             "a whole top-up before the first read"
         );
-        (reserve, modes, tokio::spawn(policy))
+        Policy {
+            reserve,
+            freeze,
+            modes,
+            task: tokio::spawn(policy),
+        }
     }
 
-    /// The Safe and channels of the 2026-12-15 report: 3.51 wxHOPR and four channels.
+    /// Eight channels topped up above their opening stakes and a Safe short of a top-up.
     #[cfg(feature = "pix-curvy")]
-    fn short_safe_below_the_channel_minimum() -> crate::reclaim::SafeView {
-        safe_view(351, &[1250, 1500, 1500, 1500], 0)
+    fn data_funds_in_the_channels() -> crate::reclaim::SafeView {
+        safe_view(500, &[1900; 8], 0)
     }
 
     #[cfg(feature = "pix-curvy")]
     #[tokio::test(start_paused = true)]
-    async fn a_pool_holding_a_top_up_reserves_and_closes_nothing() {
-        let (reserve, modes, policy) = run_policy(
-            vec![(Ok(6418), Ok(short_safe_below_the_channel_minimum()))],
+    async fn a_pool_holding_all_the_data_funds_reserves_and_closes_nothing() {
+        // The 2026-12-15 report: 3.51 wxHOPR in the Safe and four channels.
+        let policy = run_policy(
+            vec![Ok(safe_view(351, &[1250, 1500, 1500, 1500], 0))],
+            true,
             Duration::ZERO,
         );
         tokio::time::sleep(MODE_REFRESH / 2).await;
-        assert_eq!(reserve.get(), HoprBalance::zero());
-        assert_eq!(*modes.borrow(), crate::reclaim::LifecycleMode::Normal);
-        policy.abort();
+        assert_eq!(policy.reserve.get(), HoprBalance::zero());
+        assert_eq!(*policy.modes.borrow(), LifecycleMode::Normal);
+        policy.task.abort();
     }
 
     #[cfg(feature = "pix-curvy")]
     #[tokio::test(start_paused = true)]
-    async fn the_reserve_is_lent_below_the_channel_minimum_until_the_refill_is_near() {
-        use crate::reclaim::LifecycleMode;
-
-        let (reserve, modes, policy) = run_policy(
+    async fn data_funds_outside_the_pool_are_reclaimed_into_a_short_safe() {
+        let policy = run_policy(
             vec![
-                (Ok(3000), Ok(short_safe_below_the_channel_minimum())),
-                (Ok(1000), Ok(short_safe_below_the_channel_minimum())),
+                Ok(data_funds_in_the_channels()),
+                Ok(safe_view(500, &[1900; 6], 3800)),
+                Err("down"),
+                Ok(safe_view(500, &[1500; 6], 3800)),
+                Ok(safe_view(4300, &[1500; 6], 0)),
             ],
+            true,
             Duration::ZERO,
         );
         tokio::time::sleep(MODE_REFRESH / 2).await;
-        assert_eq!(reserve.get(), HoprBalance::zero());
-        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
-        tokio::time::sleep(MODE_REFRESH).await;
-        assert_eq!(reserve.get(), limits().top_up);
-        assert_eq!(*modes.borrow(), LifecycleMode::Reclaim { keep: 1 });
-        policy.abort();
-    }
-
-    #[cfg(feature = "pix-curvy")]
-    #[tokio::test(start_paused = true)]
-    async fn channels_above_the_minimum_are_reclaimed_before_the_refill_is_near() {
-        use crate::reclaim::LifecycleMode;
-
-        let (reserve, modes, policy) = run_policy(
-            vec![
-                (Ok(4100), Ok(safe_view(500, &[1500; 8], 0))),
-                (Ok(3000), Ok(safe_view(500, &[1500; 8], 0))),
-                (Ok(3000), Ok(safe_view(500, &[1500; 5], 0))),
-            ],
-            Duration::ZERO,
+        assert_eq!(policy.reserve.get(), top_up());
+        assert_eq!(
+            *policy.modes.borrow(),
+            LifecycleMode::Reclaim { keep: 6 },
+            "two channels cover the 30.35 the Safe is short of"
         );
-        tokio::time::sleep(MODE_REFRESH / 2).await;
-        assert_eq!(reserve.get(), HoprBalance::zero());
-        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
-        tokio::time::sleep(MODE_REFRESH).await;
-        assert_eq!(reserve.get(), limits().top_up);
-        assert_eq!(*modes.borrow(), LifecycleMode::Reclaim { keep: 5 });
         tokio::time::sleep(MODE_REFRESH).await;
         assert_eq!(
-            reserve.get(),
-            limits().top_up,
-            "at the minimum nothing is lent"
+            *policy.modes.borrow(),
+            LifecycleMode::Reclaim { keep: 6 },
+            "the stake is still closing"
         );
-        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
-        policy.abort();
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(
+            *policy.modes.borrow(),
+            LifecycleMode::Reclaim { keep: 6 },
+            "a failed read keeps the mode"
+        );
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(policy.reserve.get(), HoprBalance::zero());
+        assert_eq!(
+            *policy.modes.borrow(),
+            LifecycleMode::Reclaim { keep: 6 },
+            "the round is not cut once the pool holds all the data funds"
+        );
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(*policy.modes.borrow(), LifecycleMode::Normal);
+        policy.task.abort();
     }
 
     #[cfg(feature = "pix-curvy")]
     #[tokio::test(start_paused = true)]
     async fn a_cold_node_closes_nothing_new() {
-        use crate::reclaim::LifecycleMode;
-
-        let (reserve, modes, policy) = run_policy(
+        let policy = run_policy(
             vec![
-                (Ok(1000), Ok(short_safe_below_the_channel_minimum())),
-                (Ok(1000), Ok(short_safe_below_the_channel_minimum())),
+                Ok(data_funds_in_the_channels()),
+                Ok(data_funds_in_the_channels()),
             ],
+            true,
             MODE_REFRESH,
         );
         tokio::time::sleep(MODE_REFRESH / 2).await;
-        assert_eq!(reserve.get(), limits().top_up);
-        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
+        assert_eq!(policy.reserve.get(), top_up());
+        assert_eq!(*policy.modes.borrow(), LifecycleMode::Normal);
         tokio::time::sleep(MODE_REFRESH).await;
-        assert_eq!(*modes.borrow(), LifecycleMode::Reclaim { keep: 1 });
-        policy.abort();
+        assert_eq!(*policy.modes.borrow(), LifecycleMode::Reclaim { keep: 6 });
+        policy.task.abort();
     }
 
     #[cfg(feature = "pix-curvy")]
     #[tokio::test(start_paused = true)]
-    async fn a_short_safe_reclaims_channels_until_their_stake_is_in() {
-        use crate::reclaim::LifecycleMode;
-
-        let (_, modes, policy) = run_policy(
-            vec![
-                (Ok(1000), Ok(safe_view(500, &[1000, 2000, 3000], 0))),
-                (Ok(1000), Ok(safe_view(500, &[3000], 3000))),
-                (Ok(1000), Err("down")),
-                (Ok(4500), Ok(safe_view(500, &[3000], 3000))),
-                (Ok(4500), Ok(safe_view(3535, &[3000], 0))),
-            ],
+    async fn with_reclaim_off_the_reserve_is_kept_and_nothing_is_closed() {
+        let policy = run_policy(
+            vec![Ok(data_funds_in_the_channels())],
+            false,
             Duration::ZERO,
         );
         tokio::time::sleep(MODE_REFRESH / 2).await;
-        assert_eq!(*modes.borrow(), LifecycleMode::Reclaim { keep: 1 });
-        tokio::time::sleep(MODE_REFRESH).await;
-        assert_eq!(
-            *modes.borrow(),
-            LifecycleMode::Reclaim { keep: 1 },
-            "the stake is still closing"
-        );
-        tokio::time::sleep(MODE_REFRESH).await;
-        assert_eq!(
-            *modes.borrow(),
-            LifecycleMode::Reclaim { keep: 1 },
-            "a failed read keeps the mode"
-        );
-        tokio::time::sleep(MODE_REFRESH).await;
-        assert_eq!(
-            *modes.borrow(),
-            LifecycleMode::Reclaim { keep: 1 },
-            "a refill does not cut the round"
-        );
-        tokio::time::sleep(MODE_REFRESH).await;
-        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
-        policy.abort();
+        assert_eq!(policy.reserve.get(), top_up());
+        assert_eq!(*policy.modes.borrow(), LifecycleMode::Normal);
+        policy.task.abort();
     }
 
     #[cfg(feature = "pix-curvy")]
     #[tokio::test(start_paused = true)]
-    async fn an_unreadable_pool_keeps_its_last_reading() {
-        use crate::reclaim::LifecycleMode;
-
-        let (reserve, modes, policy) = run_policy(
+    async fn a_freeze_keeps_the_mode_and_the_reserve() {
+        let policy = run_policy(
             vec![
-                (Err("down"), Ok(short_safe_below_the_channel_minimum())),
-                (Ok(6418), Ok(short_safe_below_the_channel_minimum())),
-                (Err("down"), Ok(short_safe_below_the_channel_minimum())),
+                Ok(data_funds_in_the_channels()),
+                Ok(safe_view(4300, &[1500; 6], 0)),
             ],
+            true,
             Duration::ZERO,
         );
         tokio::time::sleep(MODE_REFRESH / 2).await;
-        assert_eq!(reserve.get(), limits().top_up, "never read: reserved");
-        assert_eq!(
-            *modes.borrow(),
-            LifecycleMode::Normal,
-            "never read: nothing closed"
-        );
-        tokio::time::sleep(MODE_REFRESH).await;
-        assert_eq!(reserve.get(), HoprBalance::zero());
-        tokio::time::sleep(MODE_REFRESH).await;
-        assert_eq!(reserve.get(), HoprBalance::zero());
-        assert_eq!(*modes.borrow(), LifecycleMode::Normal);
-        policy.abort();
-    }
+        assert_eq!(*policy.modes.borrow(), LifecycleMode::Reclaim { keep: 6 });
 
-    #[cfg(feature = "pix-curvy")]
-    #[test]
-    fn a_low_pool_leaves_two_deposits_at_the_production_price() -> anyhow::Result<()> {
-        let low_below = pool_low_below("6 wxHOPR".parse()?, "0.000000009 wxHOPR".parse()?);
-        assert_eq!(low_below, "15.45 wxHOPR".parse()?);
-        let deposit: HoprBalance = "5.941444608 wxHOPR".parse()?;
-        assert!(low_below >= deposit + deposit);
-        Ok(())
+        policy.freeze.set(true);
+        tokio::time::sleep(MODE_REFRESH * 2).await;
+        assert_eq!(policy.reserve.get(), top_up());
+        assert_eq!(*policy.modes.borrow(), LifecycleMode::Reclaim { keep: 6 });
+
+        policy.freeze.set(false);
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(policy.reserve.get(), HoprBalance::zero());
+        assert_eq!(*policy.modes.borrow(), LifecycleMode::Normal);
+        policy.task.abort();
     }
 
     #[cfg(feature = "pix-curvy")]
@@ -1186,7 +1189,25 @@ mod tests {
             .build_dynamic_client(MODULE.into());
         let connector = create_test_blokli_connector(&key, client, MODULE.into()).await?;
 
-        let view = read_safe_view(&connector, SAFE.into()).await?;
+        let kept = KeptFromData {
+            funding: Default::default(),
+            target_open_channels: 8,
+            top_up: HoprBalance::new_base(35),
+        };
+        let view = read_safe_view(&connector, SAFE.into(), &kept).await?;
+        let node: HoprBalance = connector.balance(me).await?;
+        assert_eq!(view.node, node);
+        assert_eq!(
+            view.kept_from_data,
+            crate::strategy::funds_kept_from_data(
+                &kept.funding,
+                kept.target_open_channels,
+                connector.minimum_ticket_price().await?,
+                connector.minimum_incoming_ticket_win_prob().await?.as_f64(),
+                kept.top_up,
+            )
+        );
+        assert!(view.kept_from_data > kept.top_up);
         assert_eq!(view.safe, HoprBalance::new_base(40));
         assert_eq!(view.open, vec![HoprBalance::from(7u32)]);
         assert_eq!(view.closing, HoprBalance::from(3u32));
@@ -1306,6 +1327,52 @@ mod tests {
 
         mode.send_replace(LifecycleMode::Normal);
         assert_eq!(safe_wxhopr(&chain).await?, HoprBalance::new_base(90));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_freeze_refuses_opens_top_ups_and_new_closes() -> anyhow::Result<()> {
+        let (chain, channel) = chain_with_safe(100, 0).await?;
+        chain
+            .open_channel(&PEER.into(), HoprBalance::new_base(10))
+            .await?
+            .await?;
+
+        chain.freeze.set(true);
+        let frozen = |result| refused_as(result, CHANNELS_FROZEN);
+        assert!(frozen(
+            chain.fund_channel(&channel, HoprBalance::new_base(1)).await
+        ));
+        let other = Address::from(OTHER_PEER);
+        assert!(frozen(
+            chain.open_channel(&other, HoprBalance::new_base(1)).await
+        ));
+        assert!(frozen(chain.close_channel(&channel).await));
+        assert_eq!(safe_wxhopr(&chain).await?, HoprBalance::new_base(90));
+
+        chain.freeze.set(false);
+        chain
+            .fund_channel(&channel, HoprBalance::new_base(1))
+            .await?
+            .await?;
+        chain.close_channel(&channel).await?.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_channel_already_closing_is_not_held_by_a_freeze() -> anyhow::Result<()> {
+        let (chain, channel) = chain_with_safe(100, 0).await?;
+        chain
+            .open_channel(&PEER.into(), HoprBalance::new_base(10))
+            .await?
+            .await?;
+        chain.close_channel(&channel).await?.await?;
+
+        chain.freeze.set(true);
+        assert!(!refused_as(
+            chain.close_channel(&channel).await,
+            CHANNELS_FROZEN
+        ));
         Ok(())
     }
 

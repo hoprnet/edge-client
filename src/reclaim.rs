@@ -62,15 +62,31 @@ pub(crate) fn lifecycle_config(
     cfg
 }
 
-/// What the Safe and the node's outgoing channels hold.
+/// What the Safe, the node and its outgoing channels hold.
 #[cfg(feature = "pix-curvy")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SafeView {
     pub safe: HoprBalance,
+    /// wxHOPR on the node's own address, not yet swept into the Safe.
+    pub node: HoprBalance,
     /// Balances of the open outgoing channels.
     pub open: Vec<HoprBalance>,
     /// Stake in outgoing channels already closing, on its way back to the Safe.
     pub closing: HoprBalance,
+    /// What buys no data: one top-up and the opening stake of every target channel.
+    pub kept_from_data: HoprBalance,
+}
+
+#[cfg(feature = "pix-curvy")]
+impl SafeView {
+    /// Data funds held outside the PIX pool; `-` saturates.
+    ///
+    /// The pool holds less than all the data funds exactly when this is not zero, so the pool
+    /// itself need not be read.
+    pub(crate) fn data_funds_outside_pool(&self) -> HoprBalance {
+        let open: HoprBalance = self.open.iter().copied().sum();
+        self.safe + self.node + open + self.closing - self.kept_from_data
+    }
 }
 
 /// How many of `open` channels to keep so the rest cover `need` whichever ones close.
@@ -92,56 +108,28 @@ pub(crate) fn channels_to_keep(open: &[HoprBalance], need: HoprBalance) -> usize
     open.len().saturating_sub(closed).max(1)
 }
 
-/// What bounds a reclaim: the pool levels that start one and the channels it leaves open.
-#[cfg(feature = "pix-curvy")]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ReclaimLimits {
-    pub top_up: HoprBalance,
-    /// A pool below this is about to need its refill.
-    pub pool_low_below: HoprBalance,
-    pub min_open_channels: usize,
-}
-
-/// How few channels a reclaim may leave for a pool holding `pool`; `None` starts no reclaim.
+/// How few channels a reclaim may leave; `None` starts no reclaim.
 ///
-/// A pool holding a top-up needs none. Below that the channel minimum is kept until the refill
-/// is near, and nothing new closes on a node too young to rank its channels.
+/// A pool holding all the data funds needs no refill, and nothing new closes on a node too young
+/// to rank its channels.
 #[cfg(feature = "pix-curvy")]
-pub(crate) fn reclaim_floor(
-    pool: HoprBalance,
-    limits: &ReclaimLimits,
-    warm: bool,
-) -> Option<usize> {
-    if pool >= limits.top_up {
+pub(crate) fn reclaim_floor(view: &SafeView, warm: bool) -> Option<usize> {
+    if view.data_funds_outside_pool().is_zero() {
         None
     } else if !warm {
         Some(usize::MAX)
-    } else if pool >= limits.pool_low_below {
-        Some(limits.min_open_channels)
     } else {
         Some(1)
     }
 }
 
-/// The Safe wxHOPR kept from the channels: none while the pool holds a top-up, and none while a
-/// node below its channel minimum can still open some before the refill is near.
+/// The Safe wxHOPR kept from the channels: none once the pool holds all the data funds.
 #[cfg(feature = "pix-curvy")]
-pub(crate) fn reserve_for(
-    pool: Option<HoprBalance>,
-    limits: &ReclaimLimits,
-    mode: LifecycleMode,
-    open: usize,
-) -> HoprBalance {
-    match pool {
-        Some(pool) if pool >= limits.top_up => HoprBalance::zero(),
-        Some(pool)
-            if pool >= limits.pool_low_below
-                && mode == LifecycleMode::Normal
-                && open < limits.min_open_channels =>
-        {
-            HoprBalance::zero()
-        }
-        _ => limits.top_up,
+pub(crate) fn reserve_for(view: &SafeView, top_up: HoprBalance) -> HoprBalance {
+    if view.data_funds_outside_pool().is_zero() {
+        HoprBalance::zero()
+    } else {
+        top_up
     }
 }
 
@@ -270,6 +258,16 @@ mod tests {
             safe: wxhopr(safe),
             open: open.iter().copied().map(wxhopr).collect(),
             closing: wxhopr(closing),
+            ..Default::default()
+        }
+    }
+
+    /// A top-up of 35 and eight opening stakes of 15 buy no data.
+    #[cfg(feature = "pix-curvy")]
+    fn sized(view: SafeView) -> SafeView {
+        SafeView {
+            kept_from_data: wxhopr(35 + 8 * 15),
+            ..view
         }
     }
 
@@ -300,79 +298,51 @@ mod tests {
     }
 
     #[cfg(feature = "pix-curvy")]
-    fn limits() -> ReclaimLimits {
-        ReclaimLimits {
-            top_up: HoprBalance::new_base(35),
-            pool_low_below: HoprBalance::new_base(15),
-            min_open_channels: 5,
-        }
-    }
-
-    #[cfg(feature = "pix-curvy")]
     #[test]
-    fn the_reclaim_floor_follows_the_pool_and_the_nodes_age() {
-        assert_eq!(reclaim_floor(wxhopr(35), &limits(), true), None);
-        assert_eq!(reclaim_floor(wxhopr(34), &limits(), true), Some(5));
-        assert_eq!(reclaim_floor(wxhopr(15), &limits(), true), Some(5));
-        assert_eq!(reclaim_floor(wxhopr(14), &limits(), true), Some(1));
+    fn the_data_funds_outside_the_pool_are_what_is_held_beyond_the_kept_share() {
+        let held = SafeView {
+            node: wxhopr(3),
+            ..sized(view(20, &[19; 8], 10))
+        };
+        assert_eq!(held.data_funds_outside_pool(), wxhopr(30));
         assert_eq!(
-            reclaim_floor(wxhopr(14), &limits(), false),
-            Some(usize::MAX)
+            sized(view(35, &[15; 8], 0)).data_funds_outside_pool(),
+            HoprBalance::zero()
         );
-        assert_eq!(reclaim_floor(wxhopr(35), &limits(), false), None);
-    }
-
-    #[cfg(feature = "pix-curvy")]
-    #[test]
-    fn the_reserve_follows_the_pool_and_the_channel_minimum() {
-        let reclaiming = LifecycleMode::Reclaim { keep: 1 };
-        for (pool, mode, open, reserved) in [
-            (Some(35), LifecycleMode::Normal, 8, 0),
-            (Some(34), LifecycleMode::Normal, 8, 35),
-            (Some(34), LifecycleMode::Normal, 5, 35),
-            (Some(34), LifecycleMode::Normal, 4, 0),
-            (Some(34), reclaiming, 4, 35),
-            (Some(14), LifecycleMode::Normal, 4, 35),
-            (None, LifecycleMode::Normal, 4, 35),
-        ] {
-            assert_eq!(
-                reserve_for(pool.map(wxhopr), &limits(), mode, open),
-                wxhopr(reserved),
-                "pool {pool:?}, {mode:?}, {open} open"
-            );
-        }
-    }
-
-    #[cfg(feature = "pix-curvy")]
-    #[test]
-    fn a_reclaim_keeps_its_floor() {
-        let eight = view(4, &[15; 8], 0);
-        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &eight, Some(5));
-        assert_eq!(mode, LifecycleMode::Reclaim { keep: 5 });
-
-        let seven = view(4, &[15; 7], 0);
-        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &seven, Some(5));
         assert_eq!(
-            mode,
-            LifecycleMode::Reclaim { keep: 5 },
-            "what the floor allows"
+            sized(view(4, &[15; 4], 0)).data_funds_outside_pool(),
+            HoprBalance::zero(),
+            "saturates"
         );
-
-        let at_the_floor = view(4, &[15; 5], 0);
-        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &at_the_floor, Some(5));
-        assert_eq!(mode, LifecycleMode::Normal);
     }
 
     #[cfg(feature = "pix-curvy")]
     #[test]
-    fn a_round_goes_below_its_floor_only_once_the_floor_drops() {
-        let round = LifecycleMode::Reclaim { keep: 5 };
-        let short = view(5, &[15; 5], 15);
-        assert_eq!(next_mode(round, wxhopr(35), &short, Some(5)), round);
-        assert_eq!(next_mode(round, wxhopr(35), &short, None), round);
+    fn the_reclaim_floor_follows_the_data_funds_and_the_nodes_age() {
+        let all_in_the_pool = sized(view(4, &[15; 8], 0));
+        assert_eq!(reclaim_floor(&all_in_the_pool, true), None);
+        assert_eq!(reclaim_floor(&all_in_the_pool, false), None);
+
+        let some_in_channels = sized(view(20, &[19; 8], 0));
+        assert_eq!(reclaim_floor(&some_in_channels, true), Some(1));
+        assert_eq!(reclaim_floor(&some_in_channels, false), Some(usize::MAX));
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn the_reserve_follows_the_data_funds() {
         assert_eq!(
-            next_mode(round, wxhopr(35), &short, Some(1)),
-            LifecycleMode::Reclaim { keep: 4 }
+            reserve_for(&sized(view(4, &[15; 8], 0)), wxhopr(35)),
+            HoprBalance::zero()
+        );
+        assert_eq!(
+            reserve_for(&sized(view(20, &[19; 8], 0)), wxhopr(35)),
+            wxhopr(35)
+        );
+        assert_eq!(
+            reserve_for(&sized(view(36, &[15; 8], 0)), wxhopr(35)),
+            wxhopr(35),
+            "a Safe holding more than the top-up"
         );
     }
 
