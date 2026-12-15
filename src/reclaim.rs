@@ -67,13 +67,15 @@ pub(crate) fn lifecycle_config(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SafeView {
     pub safe: HoprBalance,
-    /// wxHOPR on the node's own address, not yet swept into the Safe.
+    /// wxHOPR on the node's own address; the embedder moves it into the Safe.
     pub node: HoprBalance,
     /// Balances of the open outgoing channels.
     pub open: Vec<HoprBalance>,
     /// Stake in outgoing channels already closing, on its way back to the Safe.
     pub closing: HoprBalance,
     /// What buys no data: one top-up and the opening stake of every target channel.
+    ///
+    /// A refill is a whole top-up; the one kept here is what the last may take past the data funds.
     pub kept_from_data: HoprBalance,
 }
 
@@ -138,7 +140,7 @@ pub(crate) fn reserve_for(view: &SafeView, top_up: HoprBalance) -> HoprBalance {
 /// Reclaims while the Safe is short of it: closes enough channels above `floor` to cover it
 /// together with the stake already closing, then waits for that stake. Normal once the Safe holds
 /// a top-up or nothing is closing and nothing is left to close. Without a `floor` no reclaim
-/// starts, and one already running closes nothing more.
+/// starts, and one already running closes nothing more: it only waits for the stake closing.
 #[cfg(feature = "pix-curvy")]
 pub(crate) fn next_mode(
     current: LifecycleMode,
@@ -158,7 +160,8 @@ pub(crate) fn next_mode(
     let keep = match (current, floor) {
         (LifecycleMode::Normal, None) => return LifecycleMode::Normal,
         (LifecycleMode::Normal, Some(floor)) => keep(floor),
-        (LifecycleMode::Reclaim { keep: kept }, None) => kept,
+        // Closes not sent yet would free stake no refill takes.
+        (LifecycleMode::Reclaim { keep: kept }, None) => kept.max(view.open.len()),
         // Only ever down: a rebuild mid-round would restart the closes it already chose.
         (LifecycleMode::Reclaim { keep: kept }, Some(floor)) => kept.min(keep(floor)),
     };
@@ -465,6 +468,38 @@ mod tests {
         // Two closes are out, 8 + 25 is still short: the third is still owed.
         let mode = next_mode(round, wxhopr(35), &view(8, &[15, 15, 15, 15], 25), Some(1));
         assert_eq!(mode, LifecycleMode::Reclaim { keep: 3 });
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_round_whose_gate_closed_sends_no_more_closes() {
+        let round = LifecycleMode::Reclaim { keep: 3 };
+        let mode = next_mode(round, wxhopr(35), &view(8, &[15; 4], 25), None);
+        assert_eq!(
+            mode,
+            LifecycleMode::Reclaim { keep: 4 },
+            "the fourth channel stays, the stake closing is awaited"
+        );
+
+        let mode = next_mode(round, wxhopr(35), &view(8, &[15; 4], 0), None);
+        assert_eq!(mode, LifecycleMode::Normal);
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_whole_refill_through_an_open_gate_leaves_the_opening_stakes_outside_the_pool() {
+        // 2 of data funds outside the pool, yet the refill takes a whole top-up of 35.
+        let before = sized(view(5, &[19; 8], 0));
+        assert_eq!(before.data_funds_outside_pool(), wxhopr(2));
+        let mode = next_mode(LifecycleMode::Normal, wxhopr(35), &before, Some(1));
+        assert_eq!(mode, LifecycleMode::Reclaim { keep: 6 });
+
+        // Two channels closed into the Safe, one top-up moved to the pool.
+        let after = sized(view(5 + 2 * 19 - 35, &[19; 6], 0));
+        let outside: HoprBalance = after.safe + after.open.iter().copied().sum::<HoprBalance>();
+        assert!(outside >= wxhopr(8 * 15));
+        assert_eq!(reserve_for(&after, wxhopr(35)), HoprBalance::zero());
+        assert_eq!(reclaim_floor(&after, true), None);
     }
 
     #[cfg(feature = "pix-curvy")]

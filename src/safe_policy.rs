@@ -54,7 +54,7 @@ impl SafeReserve {
     }
 }
 
-/// Stops every channel change while set: the embedder has no data funds left to spend.
+/// Stops every new channel open, top-up and close while set: the embedder has no data funds left to spend.
 ///
 /// Clones share one flag. Unset by default.
 #[derive(Clone, Debug, Default)]
@@ -1078,10 +1078,15 @@ mod tests {
         assert_eq!(
             *policy.modes.borrow(),
             LifecycleMode::Reclaim { keep: 6 },
-            "the round is not cut once the pool holds all the data funds"
+            "the pool holds all the data funds, the stake closing is still awaited"
         );
         tokio::time::sleep(MODE_REFRESH).await;
         assert_eq!(*policy.modes.borrow(), LifecycleMode::Normal);
+        assert_eq!(
+            policy.reserve.get(),
+            HoprBalance::zero(),
+            "the stake is kept share: it goes back to the channels"
+        );
         policy.task.abort();
     }
 
