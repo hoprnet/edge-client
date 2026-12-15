@@ -122,7 +122,7 @@ where
             match pool_balance().await {
                 Ok(balance) => pool = Some(balance),
                 Err(error) => {
-                    tracing::debug!(%error, "PIX pool balance unreadable; last reading kept");
+                    tracing::debug!(%error, "PIX pool balance unreadable; the last reading is kept, if any");
                 }
             }
             let view = match safe_view().await {
