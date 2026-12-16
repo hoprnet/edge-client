@@ -697,7 +697,7 @@ impl Edgli {
         #[cfg(feature = "pix-curvy")]
         let mut pix_deposit_cancel: Option<crate::PixDepositCancel> = None;
         #[cfg(feature = "pix-curvy")]
-        let mut pix_funding: Option<(super::strategy::PixFundingPolicy, bool)> = None;
+        let mut pix_funding: Option<(super::strategy::PixFundingPolicy, bool, f64)> = None;
         // Zero unless a funded PIX pool claims part of the Safe from the channels.
         let safe_reserve = crate::safe_policy::SafeReserve::default();
         let channel_freeze = crate::safe_policy::ChannelFreeze::default();
@@ -775,11 +775,13 @@ impl Edgli {
                         let held_pool = Arc::new(held_pool);
                         pix_float = Some(PixFloatHandle(Arc::clone(&held_pool)));
                         pix_deposits = Some(hold);
-                        pix_funding = sub_cfg
-                            .pool
-                            .funding
-                            .clone()
-                            .map(|policy| (policy, sub_cfg.pool.reclaim_channels));
+                        pix_funding = sub_cfg.pool.funding.clone().map(|policy| {
+                            (
+                                policy,
+                                sub_cfg.pool.reclaim_channels,
+                                sub_cfg.pool.activation_fee_multiplier,
+                            )
+                        });
                         pix_deposit_cancel = Some(deposit_cancel);
                         strategy.build_curvy_with_pool::<_, _, SpecDepositAddress>(
                             held_pool,
@@ -802,9 +804,9 @@ impl Edgli {
         // Past its lease the strategy itself gives a write up.
         let settle_within = lifecycle_cfg.concurrency.action_lease_timeout;
         #[cfg(feature = "pix-curvy")]
-        let (channel_funding, target_open_channels, warm_after) = (
+        let (channel_funding, min_open_channels, warm_after) = (
             lifecycle_cfg.funding.clone(),
-            lifecycle_cfg.population.target_open_channels,
+            lifecycle_cfg.population.min_open_channels,
             lifecycle_cfg.restart.startup_close_grace_period,
         );
         let lifecycle = crate::reclaim::supervise_lifecycle(
@@ -837,12 +839,13 @@ impl Edgli {
         let mut multi_strategy = MultiStrategy::new(strategies);
 
         #[cfg(feature = "pix-curvy")]
-        let safe_policy = pix_funding.map(|(policy, reclaim)| {
+        let safe_policy = pix_funding.map(|(policy, reclaim, multiplier)| {
             let node = Arc::clone(&node);
             let kept = crate::safe_policy::KeptFromData {
                 funding: channel_funding,
-                target_open_channels,
+                min_open_channels,
                 top_up: policy.top_up,
+                multiplier,
             };
             crate::safe_policy::run_safe_policy(
                 move || {

@@ -73,7 +73,7 @@ pub(crate) struct SafeView {
     pub open: Vec<HoprBalance>,
     /// Stake in outgoing channels already closing, on its way back to the Safe.
     pub closing: HoprBalance,
-    /// What buys no data: one top-up and the opening stake of every target channel.
+    /// What buys no data: one top-up and the opening stake of every channel the strategy needs.
     ///
     /// A refill is a whole top-up; the one kept here is what the last may take past the data funds.
     pub kept_from_data: HoprBalance,
