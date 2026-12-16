@@ -159,8 +159,9 @@ where
 #[derive(Clone, Debug)]
 pub(crate) struct KeptFromData {
     pub funding: hopr_strategy::channel_lifecycle::FundingConfig,
-    pub target_open_channels: usize,
+    pub min_open_channels: usize,
     pub top_up: HoprBalance,
+    pub multiplier: f64,
 }
 
 /// What `safe`, `chain`'s node and its outgoing channels hold, and the share `kept` buys no data with.
@@ -194,10 +195,11 @@ where
         node,
         kept_from_data: crate::strategy::funds_kept_from_data(
             &kept.funding,
-            kept.target_open_channels,
+            kept.min_open_channels,
             ticket_price,
             win_prob.as_f64(),
             kept.top_up,
+            kept.multiplier,
         ),
         ..Default::default()
     };
@@ -1196,8 +1198,9 @@ mod tests {
 
         let kept = KeptFromData {
             funding: Default::default(),
-            target_open_channels: 8,
+            min_open_channels: 5,
             top_up: HoprBalance::new_base(35),
+            multiplier: 1.0,
         };
         let view = read_safe_view(&connector, SAFE.into(), &kept).await?;
         let node: HoprBalance = connector.balance(me).await?;
@@ -1206,10 +1209,11 @@ mod tests {
             view.kept_from_data,
             crate::strategy::funds_kept_from_data(
                 &kept.funding,
-                kept.target_open_channels,
+                kept.min_open_channels,
                 connector.minimum_ticket_price().await?,
                 connector.minimum_incoming_ticket_win_prob().await?.as_f64(),
                 kept.top_up,
+                kept.multiplier,
             )
         );
         assert!(view.kept_from_data > kept.top_up);
