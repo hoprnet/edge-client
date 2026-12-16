@@ -641,7 +641,7 @@ impl Edgli {
     /// `base` with PIX switched on: the `UsePIX` capability added.
     ///
     /// Every other field of `base` is passed through, so the caller keeps control of routing,
-    /// SURB management and flow control.
+    /// SURB management, flow control, and frame-age bounds.
     #[cfg(feature = "pix")]
     pub fn with_pix(
         &self,
