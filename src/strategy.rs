@@ -424,6 +424,9 @@ pub struct PixEntryPool {
 
     /// Whether channels are closed when the Safe cannot pay a refill the pool needs. Default: on.
     pub reclaim_channels: bool,
+
+    /// Scales the Activation Fee, the funds [`funds_kept_from_data`]. Default: 1.
+    pub activation_fee_multiplier: f64,
 }
 
 #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
@@ -509,6 +512,7 @@ impl Default for PixEntryPool {
             safe_multisend_address: upstream.safe_multisend_address,
             relayer_via: None,
             reclaim_channels: true,
+            activation_fee_multiplier: 1.0,
         }
     }
 }
@@ -567,6 +571,7 @@ impl PixEntryPool {
             relayer_via: _,
             // Read by the reactor's Safe policy.
             reclaim_channels: _,
+            activation_fee_multiplier: _,
         } = self.clone();
         let (submission, relayer_url) = submission.to_upstream();
         let (note_source, curvy_indexer_url) = note_source.to_upstream();
@@ -824,16 +829,21 @@ fn channel_stakes(
     Ok(resolved.required_safe_balance(sizing.target_open_channels.div_ceil(2), missing_channels))
 }
 
-/// wxHOPR that buys no data: one PIX pool top-up and the opening stake of every target channel.
+/// The Activation Fee, wxHOPR that buys no data: one PIX pool top-up and the opening stake of
+/// every channel the strategy needs, times `multiplier`.
 pub fn funds_kept_from_data(
     funding: &FundingConfig,
-    target_open_channels: usize,
+    min_open_channels: usize,
     ticket_price: HoprBalance,
     win_prob: f64,
     pix_top_up: HoprBalance,
+    multiplier: f64,
 ) -> HoprBalance {
     let opening_stake = resolve_funding(funding, ticket_price, win_prob).initial_balance;
-    pix_top_up + opening_stake * target_open_channels as u64
+    let unscaled = pix_top_up + opening_stake * min_open_channels as u64;
+    // In parts per million: a balance has no float arithmetic. Negative and NaN scale to nothing.
+    let ppm = (multiplier.max(0.0) * 1e6).round() as u64;
+    HoprBalance::from(unscaled.amount() * ppm / 1_000_000u64)
 }
 
 /// Floor of the fund pass's refill: proactive top-ups need per-channel history not available here.
@@ -1645,6 +1655,22 @@ mod tests {
 
     #[cfg(feature = "pix")]
     #[test]
+    fn the_activation_fee_scales_with_its_multiplier() {
+        let funding = FundingConfig::default();
+        let price = HoprBalance::new_base(1);
+        let top_up = HoprBalance::new_base(35);
+        let fee = |channels, multiplier| {
+            funds_kept_from_data(&funding, channels, price, 1.0, top_up, multiplier)
+        };
+        let stake = resolve_funding(&funding, price, 1.0).initial_balance;
+        assert_eq!(fee(5, 1.0), top_up + stake * 5);
+        assert_eq!(fee(0, 0.5).amount(), top_up.amount() / 2);
+        assert_eq!(fee(5, 0.0), HoprBalance::zero());
+        assert_eq!(fee(5, -1.0), HoprBalance::zero());
+        assert_eq!(fee(5, f64::NAN), HoprBalance::zero());
+    }
+
+    #[test]
     fn bytes_at_pix_price_floors_partial_bytes() {
         let price = HoprBalance::from(9_000_000_000_u64);
         assert_eq!(
@@ -2161,6 +2187,7 @@ mod tests {
             }
         );
         assert!(PixEntryPool::default().reclaim_channels);
+        assert_eq!(PixEntryPool::default().activation_fee_multiplier, 1.0);
     }
 
     /// Each URL reaches upstream alongside the mode that needs it, and the mode that does not
