@@ -234,10 +234,10 @@ file is sealed under `PixEntryConfig::state_password`: use the same one on every
 start, since the sealed identity owns the float. `ReactorHandle::pix_pools`
 holds each pool's handles by pool id: `float` reads the float's balance and tops
 it up from the Safe, `deposits` holds and releases the pool's relayer calls, and
-`deposit_cancel` cancels a closed session's deposits. Its Safe module must
-also have the Curvy aggregator scoped as a target, or the first shield reverts.
-The pool reads its `HOPRD_CURVY_*` environment overrides on top of
-`PixEntryPool` when the strategy is built.
+`deposit_cancel` cancels a closed session's deposits. Its Safe module must also
+have the Curvy aggregator scoped as a target, or the first shield reverts. The
+pool reads its `HOPRD_CURVY_*` environment overrides on top of `PixEntryPool`
+when the strategy is built.
 
 A reactor may run several PIX stanzas, one per deposit pool
 (`PixEntryConfig::pool_id`, an id from the network's pool registry; 0 is the
