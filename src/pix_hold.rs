@@ -123,6 +123,10 @@ where
     type Receipt = P::Receipt;
     type PoolDepositData = P::PoolDepositData;
 
+    fn pool_id(&self) -> hopr_lib::api::chain::PixPoolId {
+        self.inner.pool_id()
+    }
+
     async fn generate_deposit_data(
         &self,
         id: &PixAddressId,
@@ -353,6 +357,10 @@ mod tests {
         type Receipt = ();
         type PoolDepositData = TestDepositData;
 
+        fn pool_id(&self) -> hopr_lib::api::chain::PixPoolId {
+            hopr_lib::api::chain::PixPoolId::new(7)
+        }
+
         async fn generate_deposit_data(
             &self,
             id: &PixAddressId,
@@ -444,10 +452,11 @@ mod tests {
     }
 
     fn deposit_data(id: PixAddressId) -> TestDepositData {
-        TestDepositData(PixDepositData {
+        TestDepositData(PixDepositData::new(
+            hopr_lib::api::chain::PixPoolId::new(7),
             id,
-            data: Box::new([]),
-        })
+            Vec::new(),
+        ))
     }
 
     async fn call(pool: Pool, call: RelayerCall) -> Result<(), GeneralError> {

@@ -18,6 +18,8 @@ pub use hopr_strategy::auto_approval::AutoApprovalStrategyConfig;
 pub use hopr_strategy::strategy::{AtomicStrategyState, StrategyState};
 // Re-exported so consumers can fill `PixEntryConfig::state_password`; it redacts itself in `Debug`.
 #[cfg(feature = "pix")]
+pub use hopr_lib::api::node::PixPoolId;
+#[cfg(feature = "pix")]
 pub use hopr_strategy::pix::strategy::PixRecoveryPassword;
 
 use crate::errors::{EdgliError, Result};
@@ -116,6 +118,9 @@ pub enum EdgeStrategyKind {
 #[cfg(feature = "pix")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PixEntryConfig {
+    /// The deposit pool this stanza settles in, by its id in the network's pool registry; the
+    /// default is the original pool. One stanza per pool: a Session names its pool when it opens.
+    pub pool_id: PixPoolId,
     /// Pricing and the per-deposit ceiling. Pool-agnostic.
     pub strategy: PixEntryStrategy,
     /// The selected deposit pool's own knobs.
@@ -123,9 +128,9 @@ pub struct PixEntryConfig {
     /// Directory the pool keeps its durable state in. Pool-agnostic, so a caller sets it without
     /// knowing which pool the build selected.
     ///
-    /// Only the Curvy pool has such state (`curvy-pix.redb`, which must be found again on every
-    /// start); the secp256k1 pool ignores it. `None` leaves the pool at its upstream default, the
-    /// working directory.
+    /// Only the Curvy pool has such state (`curvy-pix.redb`, or `curvy-pix-pool-<id>.redb` for a
+    /// pool other than the original one, which must be found again on every start); the secp256k1
+    /// pool ignores it. `None` leaves the pool at its upstream default, the working directory.
     pub state_dir: Option<std::path::PathBuf>,
     /// Seals the Curvy pool's state; must be the same on every start, and losing it strands the float.
     pub state_password: PixRecoveryPassword,
@@ -335,9 +340,14 @@ impl PixEntryPool {
         }
     }
 
-    /// The upstream form, with the sweep's gas top-up and retry budget left at their defaults.
-    pub(crate) fn to_upstream(&self) -> hopr_strategy::pix::pools::plain::PoolConfig {
+    /// The upstream form for the pool `pool_id`, with the sweep's gas top-up and retry budget left
+    /// at their defaults.
+    pub(crate) fn to_upstream(
+        &self,
+        pool_id: PixPoolId,
+    ) -> hopr_strategy::pix::pools::plain::PoolConfig {
         hopr_strategy::pix::pools::plain::PoolConfig {
+            pool_id,
             max_deposit_tracking_time: self.max_deposit_tracking_time,
             max_deposit_retries: self.max_deposit_retries,
             min_safe_hopr_reserve: self.min_safe_hopr_reserve,
@@ -519,8 +529,18 @@ impl Default for PixEntryPool {
 
 #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
 impl PixEntryPool {
-    /// File name of the pool's durable state inside [`PixEntryConfig::state_dir`].
+    /// File name of the original pool's durable state inside [`PixEntryConfig::state_dir`].
     pub const STATE_FILE: &str = "curvy-pix.redb";
+
+    /// File name of the durable state of the pool `pool_id` inside [`PixEntryConfig::state_dir`]:
+    /// [`Self::STATE_FILE`] for the original pool, and a name of its own for any other.
+    pub fn state_file(pool_id: PixPoolId) -> String {
+        if pool_id == PixPoolId::ORIGINAL {
+            Self::STATE_FILE.to_owned()
+        } else {
+            format!("curvy-pix-pool-{pool_id}.redb")
+        }
+    }
 
     /// The selected pool from pool-agnostic knobs; an unset knob keeps its upstream default.
     ///
@@ -548,10 +568,11 @@ impl PixEntryPool {
         }
     }
 
-    /// The upstream form. Every field is carried, since none of them is Exit-side; `blokli` is
-    /// the node's own and `state_dir` the caller's [`PixEntryConfig::state_dir`].
+    /// The upstream form for the pool `pool_id`. Every field is carried, since none of them is
+    /// Exit-side; `blokli` is the node's own and `state_dir` the caller's [`PixEntryConfig::state_dir`].
     pub(crate) fn to_upstream(
         &self,
+        pool_id: PixPoolId,
         blokli: &crate::endpoint::BlokliEndpoint,
         state_dir: Option<&std::path::Path>,
     ) -> hopr_strategy::pix::pools::curvy::PoolConfig {
@@ -577,6 +598,7 @@ impl PixEntryPool {
         let (note_source, curvy_indexer_url) = note_source.to_upstream();
         let upstream_default = hopr_strategy::pix::pools::curvy::PoolConfig::default();
         hopr_strategy::pix::pools::curvy::PoolConfig {
+            pool_id,
             blokli_url: blokli.url.clone(),
             // The embedder holds system DNS behind its tunnel while a deposit is due; port 0 = the URL's port.
             blokli_dns_override: blokli
@@ -587,7 +609,7 @@ impl PixEntryPool {
             direct_shield_settle_grace,
             token,
             state_path: state_dir
-                .map(|dir| dir.join(Self::STATE_FILE))
+                .map(|dir| dir.join(Self::state_file(pool_id)))
                 .or(upstream_default.state_path),
             operator_key_env,
             shielding,
@@ -697,17 +719,35 @@ impl EdgeStrategyKind {
     }
 }
 
+impl EdgeStrategyKind {
+    /// The deposit pool of a PIX strategy; `None` for any other kind.
+    fn pix_pool(&self) -> Option<u8> {
+        match self {
+            #[cfg(feature = "pix")]
+            Self::Pix(cfg) => Some(cfg.pool_id.get()),
+            _ => None,
+        }
+    }
+}
+
 impl MultiStrategyConfig {
     /// Rejects more than one strategy of a kind: two channel-lifecycle strategies would fight over
-    /// the same channels, two auto-approvals would race their approvals on the same Safe, and two
-    /// PIX strategies would share the Safe and state dir while the handle holds only one pool.
+    /// the same channels, and two auto-approvals would race their approvals on the same Safe. PIX
+    /// is one strategy per deposit pool, so two PIX strategies have to name different pools: two on
+    /// one pool would both pay each of its deposits.
     pub fn validate(&self) -> Result<()> {
         let mut seen = HashSet::new();
-        match self.strategies.iter().find(|s| !seen.insert(s.name())) {
-            Some(dup) => Err(EdgliError::ConfigError(format!(
-                "reactor supports a single {} strategy",
-                dup.name()
-            ))),
+        match self
+            .strategies
+            .iter()
+            .find(|s| !seen.insert((s.name(), s.pix_pool())))
+        {
+            Some(dup) => Err(EdgliError::ConfigError(match dup.pix_pool() {
+                Some(pool) => format!(
+                    "reactor supports a single PIX strategy per deposit pool, and two name pool {pool}"
+                ),
+                None => format!("reactor supports a single {} strategy", dup.name()),
+            })),
             None => Ok(()),
         }
     }
@@ -1526,6 +1566,29 @@ mod tests {
         assert!(err.contains("single auto-approval strategy"), "{err}");
     }
 
+    /// PIX is one strategy per deposit pool: stanzas for different pools run side by side, and a
+    /// second one for the same pool is refused.
+    #[cfg(feature = "pix")]
+    #[test]
+    fn validate_allows_one_pix_strategy_per_pool() {
+        let pix = |pool: u8| {
+            EdgeStrategyKind::Pix(Box::new(PixEntryConfig {
+                pool_id: PixPoolId::new(pool),
+                strategy: PixEntryStrategy::default(),
+                pool: PixEntryPool::default(),
+                state_dir: None,
+                state_password: test_password(),
+            }))
+        };
+        let mut cfg = default_strategy_cfg(&IncentiveConfiguration::default()).unwrap();
+        cfg.strategies.extend([pix(0), pix(7)]);
+        assert!(cfg.validate().is_ok(), "two pools, two strategies");
+
+        cfg.strategies.push(pix(7));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("two name pool 7"), "{err}");
+    }
+
     #[test]
     fn default_strategy_cfg_keeps_the_safe_allowance_topped_up() {
         let cfg = default_strategy_cfg(&IncentiveConfiguration::default()).unwrap();
@@ -2091,7 +2154,7 @@ mod tests {
             max_deposit_retries: 7,
             min_safe_hopr_reserve: "200 wxHOPR".parse().unwrap(),
         }
-        .to_upstream();
+        .to_upstream(PixPoolId::ORIGINAL);
         assert_eq!(
             overridden.max_deposit_tracking_time,
             Duration::from_secs(30)
@@ -2179,8 +2242,11 @@ mod tests {
         assert_eq!(upstream.relayer_url, None);
 
         assert_eq!(
-            PixEntryPool::default()
-                .to_upstream(&BlokliEndpoint::new(upstream.blokli_url.clone()), None),
+            PixEntryPool::default().to_upstream(
+                PixPoolId::ORIGINAL,
+                &BlokliEndpoint::new(upstream.blokli_url.clone()),
+                None
+            ),
             PoolConfig {
                 submission: CurvySubmission::Operator,
                 ..upstream
@@ -2188,6 +2254,32 @@ mod tests {
         );
         assert!(PixEntryPool::default().reclaim_channels);
         assert_eq!(PixEntryPool::default().activation_fee_multiplier, 1.0);
+    }
+
+    /// Two Curvy pools given one state directory must not share a file, and the original pool
+    /// keeps the name it had.
+    #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
+    #[test]
+    fn each_curvy_pool_keeps_its_state_in_a_file_of_its_own() {
+        let blokli = BlokliEndpoint::new("http://localhost:8080/".parse().unwrap());
+        let dir = std::path::Path::new("/var/lib/edge");
+        let upstream = |pool: u8| {
+            PixEntryPool::default().to_upstream(PixPoolId::new(pool), &blokli, Some(dir))
+        };
+
+        assert_eq!(
+            upstream(0).state_path,
+            Some(dir.join(PixEntryPool::STATE_FILE))
+        );
+        assert_eq!(
+            upstream(7).state_path,
+            Some(dir.join("curvy-pix-pool-7.redb"))
+        );
+        assert_eq!(
+            upstream(7).pool_id,
+            PixPoolId::new(7),
+            "the upstream pool runs under the stanza's id"
+        );
     }
 
     /// Each URL reaches upstream alongside the mode that needs it, and the mode that does not
@@ -2206,7 +2298,11 @@ mod tests {
             note_source: PixCurvyNoteSource::CurvyIndexer(indexer.clone()),
             ..Default::default()
         }
-        .to_upstream(&BlokliEndpoint::new(blokli.clone()), None);
+        .to_upstream(
+            PixPoolId::ORIGINAL,
+            &BlokliEndpoint::new(blokli.clone()),
+            None,
+        );
         assert_eq!(upstream.submission, CurvySubmission::Relayer);
         assert_eq!(upstream.relayer_url, Some(relayer));
         assert_eq!(upstream.note_source, CurvyNoteSource::CurvyIndexer);
@@ -2217,7 +2313,7 @@ mod tests {
             note_source: PixCurvyNoteSource::Blokli,
             ..Default::default()
         }
-        .to_upstream(&BlokliEndpoint::new(blokli), None);
+        .to_upstream(PixPoolId::ORIGINAL, &BlokliEndpoint::new(blokli), None);
         assert_eq!(upstream.submission, CurvySubmission::Operator);
         assert_eq!(upstream.relayer_url, None);
         assert_eq!(upstream.note_source, CurvyNoteSource::Blokli);
@@ -2239,6 +2335,7 @@ mod tests {
             ..Default::default()
         }
         .to_upstream(
+            PixPoolId::ORIGINAL,
             &BlokliEndpoint::new(blokli.clone()),
             Some(std::path::Path::new("/var/lib/node")),
         );
@@ -2267,7 +2364,7 @@ mod tests {
 
         let pinned_port = BlokliEndpoint::new(blokli.clone())
             .with_dns_override(BlokliDnsOverride::new(ip, Some(3002)));
-        let upstream = PixEntryPool::default().to_upstream(&pinned_port, None);
+        let upstream = PixEntryPool::default().to_upstream(PixPoolId::ORIGINAL, &pinned_port, None);
         assert_eq!(
             upstream.blokli_dns_override,
             Some(std::net::SocketAddr::new(ip, 3002))
@@ -2275,13 +2372,17 @@ mod tests {
 
         let url_port =
             BlokliEndpoint::new(blokli.clone()).with_dns_override(BlokliDnsOverride::new(ip, None));
-        let upstream = PixEntryPool::default().to_upstream(&url_port, None);
+        let upstream = PixEntryPool::default().to_upstream(PixPoolId::ORIGINAL, &url_port, None);
         assert_eq!(
             upstream.blokli_dns_override,
             Some(std::net::SocketAddr::new(ip, 0))
         );
 
-        let upstream = PixEntryPool::default().to_upstream(&BlokliEndpoint::new(blokli), None);
+        let upstream = PixEntryPool::default().to_upstream(
+            PixPoolId::ORIGINAL,
+            &BlokliEndpoint::new(blokli),
+            None,
+        );
         assert_eq!(upstream.blokli_dns_override, None);
     }
 
@@ -2337,6 +2438,7 @@ mod tests {
     #[test]
     fn pix_entry_halves_do_not_disturb_each_other() {
         let cfg = PixEntryConfig {
+            pool_id: PixPoolId::ORIGINAL,
             strategy: PixEntryStrategy {
                 price_per_byte: "0.0001 wxHOPR".parse().unwrap(),
                 ..Default::default()
@@ -2377,7 +2479,7 @@ mod tests {
     #[cfg(all(feature = "pix-test", not(feature = "pix-curvy")))]
     #[test]
     fn pix_entry_pool_leaves_the_sweep_alone() {
-        let pool = PixEntryPool::default().to_upstream();
+        let pool = PixEntryPool::default().to_upstream(PixPoolId::ORIGINAL);
         let upstream = hopr_strategy::pix::pools::plain::PoolConfig::default();
         assert_eq!(pool.gas_xdai_per_sweep, upstream.gas_xdai_per_sweep);
         assert_eq!(pool.max_sweep_retries, upstream.max_sweep_retries);

@@ -148,6 +148,8 @@ use edgli::hopr_lib::HoprSessionClientConfig;
 // The `pix-curvy` section below lists the rest of what a Curvy deployment needs.
 let mut strategies = default_strategy_cfg(&IncentiveConfiguration::default())?;
 strategies.strategies.push(EdgeStrategyKind::Pix(Box::new(PixEntryConfig {
+    // The network's original deposit pool. Push one stanza per pool to use several.
+    pool_id: Default::default(),
     strategy: PixEntryStrategy {
         price_per_byte: "0.0001 wxHOPR".parse()?,
         max_ssa_allocation: "10 wxHOPR".parse()?,
@@ -162,6 +164,7 @@ let _reactor = edgli.run_reactor_from_cfg(strategies)?;
 
 // Ask: opt a Session in. The quota is read from this node's own `protocol.pix`
 // dimensions, so there is nothing to state and nothing to get out of step.
+// `with_pix_in(pool, ..)` asks for a pool other than the original one.
 let session_cfg = edgli.with_pix(HoprSessionClientConfig::default())?;
 
 // What one SSA cycle buys, for sizing the float below.
@@ -228,11 +231,22 @@ wxHOPR, which is 2 on Gnosis rather than the default 3. Set
 `PixEntryConfig::state_dir` so the pool's state (`curvy-pix.redb`) is found
 again on every start; without it the file lands in the working directory. The
 file is sealed under `PixEntryConfig::state_password`: use the same one on every
-start, since the sealed identity owns the float. `ReactorHandle::pix_float`
-reads the float's balance and tops it up from the Safe. Its Safe module must
+start, since the sealed identity owns the float. `ReactorHandle::pix_pools`
+holds each pool's handles by pool id: `float` reads the float's balance and tops
+it up from the Safe, `deposits` holds and releases the pool's relayer calls, and
+`deposit_cancel` cancels a closed session's deposits. Its Safe module must
 also have the Curvy aggregator scoped as a target, or the first shield reverts.
 The pool reads its `HOPRD_CURVY_*` environment overrides on top of
 `PixEntryPool` when the strategy is built.
+
+A reactor may run several PIX stanzas, one per deposit pool
+(`PixEntryConfig::pool_id`, an id from the network's pool registry; 0 is the
+original pool). A pool other than the original one keeps its state in
+`curvy-pix-pool-<id>.redb` and reads `HOPRD_CURVY_<NAME>_POOL_<id>` before the
+shared `HOPRD_CURVY_<NAME>`. `Edgli::with_pix_in(pool, ..)` opens a Session in a
+given pool; the Exit refuses a pool it does not serve. All pools draw on the one
+Safe, so with funding policies on several pools the Safe keeps the sum of their
+top-ups.
 
 #### `pix-test` is not for production
 
