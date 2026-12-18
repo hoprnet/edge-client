@@ -24,20 +24,26 @@ failures=0
 
 # Features enabled on crate `$1` in the resolved graph, one per line.
 enabled_features() {
-  cargo tree "${cargo_args[@]}" -e features -i "$1" --prefix none 2>/dev/null \
-    | sed -n 's/^.*feature "\(.*\)".*$/\1/p' | sort -u
+    cargo tree "${cargo_args[@]}" -e features -i "$1" --prefix none 2>/dev/null |
+        sed -n 's/^.*feature "\(.*\)".*$/\1/p' | sort -u
 }
 
 has_feature() { # crate feature
-  enabled_features "$1" | grep -qx "$2"
+    enabled_features "$1" | grep -qx "$2"
 }
 
 expect_on() {
-  if has_feature "$1" "$2"; then echo "ok:   $1 has feature $2"; else echo "FAIL: $1 lacks feature $2 (control)"; failures=$((failures + 1)); fi
+    if has_feature "$1" "$2"; then echo "ok:   $1 has feature $2"; else
+        echo "FAIL: $1 lacks feature $2 (control)"
+        failures=$((failures + 1))
+    fi
 }
 
 expect_off() {
-  if has_feature "$1" "$2"; then echo "FAIL: $1 has feature $2"; failures=$((failures + 1)); else echo "ok:   $1 has no feature $2"; fi
+    if has_feature "$1" "$2"; then
+        echo "FAIL: $1 has feature $2"
+        failures=$((failures + 1))
+    else echo "ok:   $1 has no feature $2"; fi
 }
 
 # Controls: features that an entry must have.
@@ -58,14 +64,14 @@ expect_off hopr-ticket-manager manager
 
 # `ahash` and `hashbrown` enter `hopr-ticket-manager` only through `manager`; check the edge itself.
 if cargo tree "${cargo_args[@]}" -e normal --prefix none -p hopr-ticket-manager --depth 1 2>/dev/null | grep -qE '^(ahash|hashbrown) '; then
-  echo "FAIL: hopr-ticket-manager depends on ahash or hashbrown"
-  failures=$((failures + 1))
+    echo "FAIL: hopr-ticket-manager depends on ahash or hashbrown"
+    failures=$((failures + 1))
 else
-  echo "ok:   hopr-ticket-manager has no ahash or hashbrown dependency"
+    echo "ok:   hopr-ticket-manager has no ahash or hashbrown dependency"
 fi
 
 if [ "$failures" -ne 0 ]; then
-  echo "$failures fence check(s) failed"
-  exit 1
+    echo "$failures fence check(s) failed"
+    exit 1
 fi
 echo "entry fence holds"
