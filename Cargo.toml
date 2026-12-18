@@ -123,7 +123,7 @@ hopr-lib = { git = "https://github.com/hoprnet/hoprnet", branch = "master", feat
 # Version requirements are kept compatible with the pinned hoprnet rev's own workspace Cargo.toml -- a skew here puts two `hopr-api` majors on either side of the strategy boundary, which are two unrelated traits.
 hopr-chain-connector = { version = "0.38.0", features = ["runtime-tokio"] }
 hopr-ct-full-network = { version = "0.13.0" }
-hopr-strategy = { version = "13.0.0", features = [
+hopr-strategy = { version = "15.0.0", features = [
   "strategy-auto-approval",
   "strategy-channel-lifecycle",
 ] }
@@ -159,7 +159,7 @@ hopr-chain-connector = { version = "0.38.0", features = [
 tokio = { version = "1.53.2", features = ["full", "test-util"] }
 tempfile = "3.27.0"
 # `testing` exposes the node adapters the reclaim test runs the unchanged lifecycle strategy on.
-hopr-strategy = { version = "13.0.0", features = [
+hopr-strategy = { version = "15.0.0", features = [
   "strategy-auto-approval",
   "strategy-channel-lifecycle",
   "testing",
@@ -175,3 +175,7 @@ hopr-strategy = { version = "13.0.0", features = [
 [profile.tracer]
 inherits = "release"
 debug-assertions = true
+
+# Development only: hopr-strategy 15.0.0 (CORE-1561) is not released yet. Remove after release.
+[patch.crates-io]
+hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", branch = "feature/core-1561-feat-make-auto-approve-strategys-default" }

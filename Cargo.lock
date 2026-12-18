@@ -4933,9 +4933,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-strategy"
-version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0d1a592f53e292079cd51bd669bed85d33f5e69030a4b65fef1f088e8b333e0"
+version = "15.0.0"
+source = "git+https://github.com/hoprnet/hopr-strategy?branch=feature%2Fcore-1561-feat-make-auto-approve-strategys-default#4a14340b62d85a58f7a5286afbd84c8a354ddaec"
 dependencies = [
  "anyhow",
  "async-trait",
