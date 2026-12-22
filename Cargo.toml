@@ -117,19 +117,19 @@ url = { version = "2.5.8", optional = true }
 validator = { version = "0.21.0", optional = true }
 
 # Until hoprnet/hoprnet#8879 is on master.
-hopr-lib = { git = "https://github.com/hoprnet/hoprnet", rev = "f4d54e0185cc172075f9683b4e454f9930adb3ea", features = [
+hopr-lib = { git = "https://github.com/hoprnet/hoprnet", rev = "f4c0fc1a2e5731cb5858bfd35c9c741ade957a92", features = [
   "session-client",
   "serde",
 ] }
 # Version requirements are kept compatible with the pinned hoprnet rev's own workspace Cargo.toml -- a skew here puts two `hopr-api` majors on either side of the strategy boundary, which are two unrelated traits.
 hopr-chain-connector = { version = "0.39.0", features = ["runtime-tokio"] }
-hopr-ct-full-network = { version = "0.16.0" }
+hopr-ct-full-network = { version = "0.17.0" }
 hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "308222f3952282861752a91303300ee739c7b386", features = [
   "strategy-auto-approval",
   "strategy-channel-lifecycle",
 ] }
 hopr-ticket-manager = { version = "0.13.0" }
-hopr-network-graph = { version = "0.17.0" }
+hopr-network-graph = { version = "0.18.0" }
 hopr-transport-p2p = { version = "0.17.0" }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
