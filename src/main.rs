@@ -240,6 +240,7 @@ async fn main() -> anyhow::Result<()> {
         None,
         args.probe_local_addresses,
         args.ticket_store_file_path,
+        None,
         |s| {
             info!(?s, "Initialization stage");
         },
