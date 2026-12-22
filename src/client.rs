@@ -335,7 +335,10 @@ impl Edgli {
         };
 
         visitor(EdgliInitState::CreatingNode);
-        info!("Building HOPR edge node directly via HoprBuilder");
+        info!(
+            pipeline_engine = ?cfg.protocol.packet.pipeline.engine,
+            "Building HOPR edge node directly via HoprBuilder"
+        );
 
         let probe_cfg = EgressConfig {
             interval: std::time::Duration::from_secs(3),

@@ -93,6 +93,16 @@ pub struct CliArgs {
         required = false
     )]
     pub ticket_store_file_path: Option<PathBuf>,
+
+    /// Enable the opt-in tile-based packet Data Plane engine with the Edge memory profile
+    #[cfg(feature = "tile-pipeline")]
+    #[arg(
+        long,
+        env = "HOPR_EDGE_TILE_PIPELINE",
+        help = "Enable the tile-based packet Data Plane engine using the lightweight Edge profile",
+        default_value_t = false
+    )]
+    pub tile_pipeline: bool,
 }
 
 fn init_logger() -> anyhow::Result<()> {
@@ -214,6 +224,8 @@ async fn main() -> anyhow::Result<()> {
 
     let mut cfg: HoprLibConfig = serde_yaml::from_str(&std::fs::read_to_string(args.config)?)?;
     cfg.protocol.path_planner = edgli::latency_path_planner_config(0.1);
+    #[cfg(feature = "tile-pipeline")]
+    apply_tile_pipeline_flag(&mut cfg, args.tile_pipeline);
 
     // Find or create an identity
     let hopr_keys: HoprKeys = IdentityRetrievalModes::FromFile {
@@ -267,4 +279,81 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(feature = "tile-pipeline")]
+fn apply_tile_pipeline_flag(cfg: &mut HoprLibConfig, tile_pipeline: bool) {
+    if tile_pipeline && cfg.protocol.packet.pipeline.engine == edgli::PipelineEngine::Legacy {
+        cfg.protocol.packet.pipeline.engine =
+            edgli::PipelineEngine::Tile(edgli::edge_tile_pipeline_config());
+    }
+}
+
+#[cfg(all(test, feature = "tile-pipeline"))]
+mod tests {
+    use super::*;
+    use edgli::{PipelineEngine, TileMemoryProfile, TilePipelineConfig};
+
+    #[test]
+    fn tile_pipeline_flag_enables_edge_profile_without_overwriting_yaml() -> anyhow::Result<()> {
+        let mut cfg = HoprLibConfig::default();
+        apply_tile_pipeline_flag(&mut cfg, false);
+        assert_eq!(cfg.protocol.packet.pipeline.engine, PipelineEngine::Legacy);
+
+        apply_tile_pipeline_flag(&mut cfg, true);
+        assert_eq!(
+            cfg.protocol.packet.pipeline.engine,
+            PipelineEngine::Tile(TilePipelineConfig {
+                memory_profile: TileMemoryProfile::Edge,
+                ..TilePipelineConfig::default()
+            })
+        );
+
+        let custom = TilePipelineConfig {
+            decode_tiles: Some(2),
+            encode_tiles: Some(2),
+            memory_profile: TileMemoryProfile::Relay,
+            pin_cores: true,
+            per_peer_egress_capacity: Some(128),
+        };
+        let mut yaml_cfg: HoprLibConfig = serde_yaml::from_str(
+            r#"
+protocol:
+  packet:
+    pipeline:
+      output_concurrency: null
+      input_concurrency: null
+      ack_config:
+        ack_input_concurrency: null
+        ack_output_concurrency: null
+      engine:
+        tile:
+          memory_profile: relay
+          decode_tiles: 2
+          encode_tiles: 2
+          pin_cores: true
+          per_peer_egress_capacity: 128
+"#,
+        )?;
+        apply_tile_pipeline_flag(&mut yaml_cfg, true);
+        assert_eq!(
+            yaml_cfg.protocol.packet.pipeline.engine,
+            PipelineEngine::Tile(custom)
+        );
+
+        let args = CliArgs::try_parse_from([
+            "edgli",
+            "--identity-password",
+            "secret",
+            "--identity-file-path",
+            "/tmp/id",
+            "--config",
+            "/tmp/cfg.yaml",
+            "--blokli-url",
+            "http://127.0.0.1:8080",
+            "--tile-pipeline",
+        ])?;
+        assert!(args.tile_pipeline);
+        Ok(())
+    }
 }

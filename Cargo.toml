@@ -18,7 +18,13 @@ path = "src/main.rs"
 required-features = ["runtime-tokio", "blokli"]
 
 [features]
-default = ["runtime-tokio", "blokli", "pix-curvy", "state-dump"]
+default = [
+  "runtime-tokio",
+  "blokli",
+  "pix-curvy",
+  "state-dump",
+  "tile-pipeline",
+]
 runtime-tokio = [
   "dep:tokio",
   "hopr-lib/runtime-tokio",
@@ -34,6 +40,7 @@ telemetry = [
   # "dep:tracing-opentelemetry",
 ]
 testing = ["hopr-lib/testing"]
+tile-pipeline = ["hopr-lib/tile-pipeline"]
 blokli = ["dep:tokio", "dep:url", "dep:serde", "dep:serde_json"]
 # Periodic component diagnostics, managed with the node's other background tasks.
 state-dump = [
@@ -116,7 +123,7 @@ opentelemetry_sdk = { version = "0.32.1", optional = true }
 url = { version = "2.5.8", optional = true }
 validator = { version = "0.21.0", optional = true }
 
-hopr-lib = { git = "https://github.com/hoprnet/hoprnet", branch = "master", features = [
+hopr-lib = { git = "https://github.com/hoprnet/hoprnet", rev = "f0c221558d94dcaf02b52fddaa969ad5de56eb96", features = [
   "session-client",
   "serde",
 ] }
