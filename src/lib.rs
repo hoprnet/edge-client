@@ -55,6 +55,11 @@ pub use hopr_lib::exports::transport::Dial;
 // Re-exported so consumers can set per-session flow control (the `flow_control`
 // field of `HoprSessionClientConfig`) without reaching into `hopr_lib` internals.
 pub use hopr_lib::exports::transport::FlowControlConfig;
+
+// Re-exported so consumers can opt into the tile Data Plane without reaching into `hopr_lib` internals.
+pub use hopr_lib::config::PipelineEngine;
+#[cfg(feature = "tile-pipeline")]
+pub use hopr_lib::config::{TileMemoryProfile, TilePipelineConfig};
 // PIX session surface for consumers, plus SessionCapability (also needed for Segmentation/retransmission) which was previously only reachable via hopr_lib::.
 #[cfg(feature = "pix")]
 pub use hopr_lib::{InvalidPixParams, LOCAL_PIX_SUITE, PixParams, SessionCapability};
@@ -98,6 +103,20 @@ pub fn latency_path_planner_config(min_ack_rate: f64) -> PathPlannerConfig {
         latency_halflife: std::time::Duration::from_millis(100),
         min_paths_anonymity_floor: 0,
         ..PathPlannerConfig::default()
+    }
+}
+
+/// Returns a [`TilePipelineConfig`] tuned for edge clients.
+///
+/// Selects [`TileMemoryProfile::Edge`] (4.5 MiB pre-allocated ceiling, 1 cooperative tile thread,
+/// zero spin, and a 256-packet per-peer egress cap) while leaving tile counts on the role-aware
+/// defaults.
+#[cfg(feature = "tile-pipeline")]
+#[must_use]
+pub fn edge_tile_pipeline_config() -> TilePipelineConfig {
+    TilePipelineConfig {
+        memory_profile: TileMemoryProfile::Edge,
+        ..TilePipelineConfig::default()
     }
 }
 

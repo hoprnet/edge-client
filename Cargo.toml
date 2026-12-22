@@ -34,6 +34,7 @@ telemetry = [
   # "dep:tracing-opentelemetry",
 ]
 testing = ["hopr-lib/testing"]
+tile-pipeline = ["hopr-lib/tile-pipeline"]
 blokli = ["dep:tokio", "dep:url", "dep:serde", "dep:serde_json"]
 # Periodic component diagnostics, managed with the node's other background tasks.
 state-dump = [
