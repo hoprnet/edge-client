@@ -107,8 +107,7 @@ pub struct RefuelConfig {
 pub enum RefuelEgress {
     /// Through this interface, e.g. `en0`, resolving with the system resolver.
     Interface(String),
-    /// Through `interface`, resolving through `nameservers` over `interface` as well, e.g. a VPN tunnel
-    /// and its DNS servers where the system resolver would ask them outside the tunnel; at least one.
+    /// Through `interface`, asking `nameservers` (at least one) over it too, e.g. a tunnel whose DNS the system resolver would reach outside it.
     InterfaceWithDns {
         interface: String,
         nameservers: Vec<IpAddr>,
