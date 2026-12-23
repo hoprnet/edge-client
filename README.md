@@ -72,9 +72,10 @@ let endpoint = BlokliEndpoint::new("https://blokli.example.com".parse()?)
 ```
 
 An embedder that routes the host's traffic elsewhere, e.g. into a VPN tunnel,
-can pin the node's internet-facing sockets (p2p, Blokli, PIX pool) to one
-interface with `NetworkEgress`. Peer `/dns`, `/dns4` and `/dns6` addresses then
-resolve through its nameservers, never through the system resolver;
+can pass `NetworkEgress`. Peer `/dns`, `/dns4` and `/dns6` addresses then
+resolve through its nameservers, never through the system resolver. On macOS it
+also pins the node's internet-facing sockets (p2p, Blokli, PIX pool) to one
+interface; a Linux embedder routes them itself, e.g. by fwmark;
 `Edgli::set_egress_nameservers` swaps them after a link change. Calls that take
 a `BlokliEndpoint` or `RefuelConfig` without a node bind through their own
 `interface` field:
@@ -83,7 +84,7 @@ a `BlokliEndpoint` or `RefuelConfig` without a node bind through their own
 use edgli::NetworkEgress;
 
 let egress = NetworkEgress {
-    interface: "en0".into(), // Linux and macOS only
+    interface: "en0".into(), // macOS only
     nameservers: vec!["192.0.2.53".parse()?],
 };
 ```
@@ -445,8 +446,8 @@ Key inputs handed to `Edgli::new` (the optional ones in `EdgliOptions`):
   provided (`--blokli-url` / `HOPR_EDGE_BLOKLI_URL` on the CLI).
 - `BlockchainConnectorConfig` — connector tuning (optional; defaults applied
   when omitted).
-- `NetworkEgress` — optional interface and nameservers for the node's
-  internet-facing sockets and peer DNS names.
+- `NetworkEgress` — optional nameservers for peer DNS names and, on macOS, the
+  interface for the node's internet-facing sockets.
 - Ticket store path — a file that keeps the outgoing ticket indices across
   restarts (`--ticket-store-file-path` / `HOPR_EDGE_TICKET_STORE_FILE_PATH` on
   the CLI). Without it a temporary file is used, and a restarted node issues

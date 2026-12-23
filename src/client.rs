@@ -265,8 +265,8 @@ pub struct EdgliOptions {
     /// be shared with another node. With `None`, a temporary file is used and a restarted node
     /// issues already used indices again, which its peers reject as replays.
     pub ticket_store_path: Option<PathBuf>,
-    /// Interface for p2p, Blokli and PIX pool sockets (replacing the endpoint's) and nameservers
-    /// for `/dns*` peer addresses; `None` keeps routing table and system DNS.
+    /// Nameservers for `/dns*` peer addresses and, on macOS, the interface for p2p, Blokli and PIX
+    /// pool sockets (replacing the endpoint's); `None` keeps routing table and system DNS.
     pub network_egress: Option<NetworkEgress>,
 }
 
@@ -298,7 +298,7 @@ impl Edgli {
             network_egress,
         } = options;
         let mut cfg = cfg;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         let blokli_endpoint = match &network_egress {
             Some(network_egress) => blokli_endpoint.with_interface(&network_egress.interface),
             None => blokli_endpoint,
@@ -408,7 +408,7 @@ impl Edgli {
             packet_public_key,
         );
         let peer_resolver = network_egress.clone();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         let socket_hook = network_egress.as_ref().map(BoundNetworkEgress::socket_hook);
         let builder = HoprBuilder
             .with_identity(chain_key, packet_key)
@@ -443,7 +443,7 @@ impl Edgli {
                         }
                     });
                     let nb = HoprLibp2pNetworkBuilder::new(announcements);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(target_os = "macos")]
                     let nb = match socket_hook {
                         Some(hook) => nb.with_socket_config(hook),
                         None => nb,
