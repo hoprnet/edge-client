@@ -37,16 +37,19 @@ Embed the client by constructing an `Edgli` instance. Initialization is reported
 through a visitor callback that receives `EdgliInitState` transitions.
 
 ```rust
-use edgli::{BlokliEndpoint, Edgli, EdgliInitState, hopr_lib::{HoprKeys, config::HoprLibConfig}};
+use edgli::{BlokliEndpoint, Edgli, EdgliInitState, EdgliOptions, hopr_lib::{HoprKeys, config::HoprLibConfig}};
 
 async fn run(cfg: HoprLibConfig, keys: HoprKeys) -> anyhow::Result<()> {
     let edgli = Edgli::new(
         cfg,
         keys,
         BlokliEndpoint::new("https://blokli.example.com".parse()?), // system DNS
-        None,  // BlockchainConnectorConfig (optional)
-        false, // probe_local_addresses: filter non-public peer addresses
-        Some("tickets.redb".into()), // ticket store: keeps outgoing ticket indices across restarts
+        EdgliOptions {
+            // keeps outgoing ticket indices across restarts
+            ticket_store_path: Some("tickets.redb".into()),
+            // connector defaults, non-public peer addresses filtered, routing table and system DNS
+            ..Default::default()
+        },
         |state: EdgliInitState| tracing::info!(?state, "init"),
     )
     .await?;
@@ -66,6 +69,24 @@ use edgli::{BlokliDnsOverride, BlokliEndpoint};
 
 let endpoint = BlokliEndpoint::new("https://blokli.example.com".parse()?)
     .with_dns_override("10.1.2.1:3002".parse::<BlokliDnsOverride>()?);
+```
+
+An embedder that routes the host's traffic elsewhere, e.g. into a VPN tunnel,
+can pass `NetworkEgress`. Peer `/dns`, `/dns4` and `/dns6` addresses then
+resolve through its nameservers, never through the system resolver. On macOS it
+also pins the node's internet-facing sockets (p2p, Blokli, PIX pool) to one
+interface; a Linux embedder routes them itself, e.g. by fwmark;
+`Edgli::set_egress_nameservers` swaps them after a link change. Calls that take
+a `BlokliEndpoint` or `RefuelConfig` without a node bind through their own
+`interface` field:
+
+```rust
+use edgli::NetworkEgress;
+
+let egress = NetworkEgress {
+    interface: "en0".into(), // macOS only
+    nameservers: vec!["192.0.2.53".parse()?],
+};
 ```
 
 IPv6 addresses with a port use bracketed socket syntax, for example
@@ -416,7 +437,7 @@ HOPR mixnet            Blokli (read-only
  session client)       local RPC node)
 ```
 
-Key inputs handed to `Edgli::new`:
+Key inputs handed to `Edgli::new` (the optional ones in `EdgliOptions`):
 
 - `HoprLibConfig` — host / transport / safe-module configuration.
 - `HoprKeys` — packet key + chain key pair.
@@ -425,6 +446,8 @@ Key inputs handed to `Edgli::new`:
   provided (`--blokli-url` / `HOPR_EDGE_BLOKLI_URL` on the CLI).
 - `BlockchainConnectorConfig` — connector tuning (optional; defaults applied
   when omitted).
+- `NetworkEgress` — optional nameservers for peer DNS names and, on macOS, the
+  interface for the node's internet-facing sockets.
 - Ticket store path — a file that keeps the outgoing ticket indices across
   restarts (`--ticket-store-file-path` / `HOPR_EDGE_TICKET_STORE_FILE_PATH` on
   the CLI). Without it a temporary file is used, and a restarted node issues
@@ -449,8 +472,8 @@ Key inputs handed to `Edgli::new`:
 - **Local peers not probed.** By default non-public (private, loopback,
   link-local) peer addresses from announcements are filtered before dialing.
   Pass `--probe-local-addresses` (or `HOPR_EDGE_PROBE_LOCAL_ADDRESSES=true`, or
-  the `probe_local_addresses` argument to `Edgli::new`) to probe them (e.g. a
-  same-host test cluster).
+  `EdgliOptions::probe_local_addresses`) to probe them (e.g. a same-host test
+  cluster).
 - **Profiling.** Build with `cargo build --profile tracer --features prof` and
   attach `tokio-console` (the `tracer` profile keeps TRACE-level task spans
   compiled in — see `[profile.tracer]`). (`.cargo/config.toml` already supplies

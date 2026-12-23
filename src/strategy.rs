@@ -596,6 +596,8 @@ impl PixEntryPool {
             note_source,
             curvy_indexer_url,
             safe_multisend_address,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            interface: blokli.interface.clone(),
             ..upstream_default
         }
     }

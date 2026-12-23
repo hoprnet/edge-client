@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use futures::StreamExt;
 use futures::future::{AbortHandle, abortable};
@@ -12,7 +13,7 @@ use hopr_lib::api::{
     chain::{ChainReadSafeOperations, ChainValues as _, SafeSelector},
     node::{HasChainApi, IncentiveChannelOperations},
     types::{
-        crypto::prelude::OffchainPublicKey,
+        crypto::prelude::{OffchainPublicKey, PeerId},
         internal::channels::ChannelStatus,
         primitive::prelude::{Address, HoprBalance},
     },
@@ -26,13 +27,14 @@ use hopr_ticket_manager::{
     HoprTicketFactory, RedbStore, TicketManagerError, ticket_factory_from_chain,
 };
 use hopr_transport_p2p::{HoprLibp2pNetworkBuilder, HoprNetwork, PeerDiscovery};
-use multiaddr::Multiaddr;
+use multiaddr::{Multiaddr, Protocol};
 use strum::{AsRefStr, Display, EnumString};
 use tracing::info;
 
 #[cfg(feature = "blokli")]
 use crate::endpoint::BlokliEndpoint;
 
+use crate::egress::{BoundNetworkEgress, NetworkEgress};
 use crate::errors::{EdgliError, Result};
 
 /// The deposit address type this build's `HoprPixSpec` produces.
@@ -126,20 +128,42 @@ fn probeable_addresses(addrs: Vec<Multiaddr>, probe_local_addresses: bool) -> Ve
     }
 }
 
+/// The IP addresses each announced peer's addresses resolved to, keyed by its packet key.
+type PeerIps = Arc<RwLock<HashMap<OffchainPublicKey, Vec<IpAddr>>>>;
+
+/// Replaces `peer_id`'s IPs with those `addrs` start with; an unresolved `/dns*` address adds none.
+fn record_peer_ips(peer_ips: &PeerIps, peer_id: &PeerId, addrs: &[Multiaddr]) {
+    let Ok(peer) = OffchainPublicKey::from_peerid(peer_id) else {
+        tracing::warn!(%peer_id, "announced peer id carries no packet key");
+        return;
+    };
+    let mut ips: Vec<IpAddr> = addrs
+        .iter()
+        .filter_map(|addr| match addr.iter().next() {
+            Some(Protocol::Ip4(ip)) => Some(IpAddr::V4(ip)),
+            Some(Protocol::Ip6(ip)) => Some(IpAddr::V6(ip)),
+            _ => None,
+        })
+        .collect();
+    ips.sort();
+    ips.dedup();
+    peer_ips
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(peer, ips);
+}
+
 /// Spawns an abortable task that drives a user-supplied closure over the running node.
 ///
 /// Returns an [`AbortHandle`] that stops the closure task when aborted.
 /// `Edgli` is kept alive for the entire duration of `f` so that background tasks
 /// remain active until `f` completes or the returned [`AbortHandle`] is used to cancel it.
 /// See [`Edgli::new`] for the arguments.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_hopr_edge_node_with<F, T>(
     cfg: HoprLibConfig,
     hopr_keys: HoprKeys,
     blokli_endpoint: BlokliEndpoint,
-    blokli_connector_config: Option<BlockchainConnectorConfig>,
-    probe_local_addresses: bool,
-    ticket_store_path: Option<PathBuf>,
+    options: EdgliOptions,
     f: F,
     visitor: impl Fn(EdgliInitState) + Send + 'static,
 ) -> Result<AbortHandle>
@@ -147,16 +171,7 @@ where
     F: Fn(Arc<HoprEdgeClient>) -> T + Send + 'static,
     T: std::future::Future<Output = ()> + Send + 'static,
 {
-    let edgli = Edgli::new(
-        cfg,
-        hopr_keys,
-        blokli_endpoint,
-        blokli_connector_config,
-        probe_local_addresses,
-        ticket_store_path,
-        visitor,
-    )
-    .await?;
+    let edgli = Edgli::new(cfg, hopr_keys, blokli_endpoint, options, visitor).await?;
     let hopr = edgli.as_hopr();
     // Keep `edgli` alive inside the spawned task so the node and all its
     // background processes remain active until `f` completes (or the abort fires).
@@ -238,6 +253,10 @@ pub struct Edgli {
     packet_public_key: OffchainPublicKey,
     /// Runtime control over the node's probing and cover traffic, shared with the running prober.
     egress: EgressControl,
+    /// The embedder's egress pinning, kept to swap its nameservers at runtime.
+    network_egress: Option<BoundNetworkEgress>,
+    /// Filled by the announcement stream the network dials from.
+    peer_ips: PeerIps,
     /// The node's chain keypair, which the plain pool signs its sweep's gas top-up with.
     ///
     /// Held because the secp256k1 pool cannot get it any other way: `HoprEdgeClient` keeps a
@@ -262,6 +281,23 @@ impl std::ops::Deref for Edgli {
     }
 }
 
+/// The optional inputs of [`Edgli::new`].
+#[derive(Clone, Debug, Default)]
+pub struct EdgliOptions {
+    /// Connector config overrides; `None` applies the connector defaults.
+    pub blokli_connector_config: Option<BlockchainConnectorConfig>,
+    /// When `true`, probe non-public (private, loopback, link-local) peer addresses from
+    /// announcements; when `false` they are filtered out before dialing.
+    pub probe_local_addresses: bool,
+    /// File that keeps the outgoing ticket indices across restarts, created if missing; must not
+    /// be shared with another node. With `None`, a temporary file is used and a restarted node
+    /// issues already used indices again, which its peers reject as replays.
+    pub ticket_store_path: Option<PathBuf>,
+    /// Nameservers for `/dns*` peer addresses and, on macOS, the interface for p2p, Blokli and PIX
+    /// pool sockets (replacing the endpoint's); `None` keeps routing table and system DNS.
+    pub network_egress: Option<NetworkEgress>,
+}
+
 impl Edgli {
     /// Constructs and starts an edge HOPR node.
     ///
@@ -274,25 +310,31 @@ impl Edgli {
     /// * `hopr_keys` – chain and packet keypairs
     /// * `blokli_endpoint` – Blokli service URL and optional DNS override, built with
     ///   [`BlokliEndpoint::new`]; there is no default URL
-    /// * `blokli_connector_config` – optional connector config overrides
-    /// * `probe_local_addresses` – when `true`, probe non-public (private,
-    ///   loopback, link-local) peer addresses from announcements; when `false`
-    ///   (default) they are filtered out before dialing
-    /// * `ticket_store_path` – file that keeps the outgoing ticket indices across
-    ///   restarts, created if missing; must not be shared with another node. With `None`,
-    ///   a temporary file is used and a restarted node issues already used indices again,
-    ///   which its peers reject as replays
+    /// * `options` – optional inputs, see [`EdgliOptions`]; `EdgliOptions::default()` sets none
     /// * `visitor` – called at each [`EdgliInitState`] transition for progress reporting
     pub async fn new(
         cfg: HoprLibConfig,
         hopr_keys: HoprKeys,
         blokli_endpoint: BlokliEndpoint,
-        blokli_connector_config: Option<BlockchainConnectorConfig>,
-        probe_local_addresses: bool,
-        ticket_store_path: Option<PathBuf>,
+        options: EdgliOptions,
         visitor: impl Fn(EdgliInitState) + Send + 'static,
     ) -> Result<Self> {
+        let EdgliOptions {
+            blokli_connector_config,
+            probe_local_addresses,
+            ticket_store_path,
+            network_egress,
+        } = options;
         let mut cfg = cfg;
+        #[cfg(target_os = "macos")]
+        let blokli_endpoint = match &network_egress {
+            Some(network_egress) => blokli_endpoint.with_interface(&network_egress.interface),
+            None => blokli_endpoint,
+        };
+        let network_egress = network_egress
+            .as_ref()
+            .map(BoundNetworkEgress::new)
+            .transpose()?;
         cfg.protocol.mixer = edge_mixer_config(cfg.protocol.mixer);
 
         visitor(EdgliInitState::ValidatingConfig);
@@ -393,6 +435,11 @@ impl Edgli {
             chain_key.public().to_address().to_string(),
             packet_public_key,
         );
+        let peer_resolver = network_egress.clone();
+        let peer_ips = PeerIps::default();
+        let announced_peer_ips = peer_ips.clone();
+        #[cfg(target_os = "macos")]
+        let socket_hook = network_egress.as_ref().map(BoundNetworkEgress::socket_hook);
         let builder = HoprBuilder
             .with_identity(chain_key, packet_key)
             .with_config(cfg)
@@ -411,14 +458,29 @@ impl Edgli {
                             .try_into()
                             .map_err(hopr_lib::errors::HoprLibError::TransportError)?,
                     ];
-                    let nb = HoprLibp2pNetworkBuilder::new(peer_discovery_rx.map(
-                        move |(peer_id, addrs)| {
+                    let announcements = peer_discovery_rx.then(move |(peer_id, addrs)| {
+                        let resolver = peer_resolver.clone();
+                        let peer_ips = announced_peer_ips.clone();
+                        async move {
+                            // Resolved before filtering, so a name pointing at a private address is filtered too.
+                            let addrs = match resolver {
+                                Some(resolver) => resolver.resolve_peer_addresses(addrs).await,
+                                None => addrs,
+                            };
+                            // Before filtering, so the embedder sees every address the peer resolved to.
+                            record_peer_ips(&peer_ips, &peer_id, &addrs);
                             PeerDiscovery::Announce(
                                 peer_id,
                                 probeable_addresses(addrs, probe_local_addresses),
                             )
-                        },
-                    ));
+                        }
+                    });
+                    let nb = HoprLibp2pNetworkBuilder::new(announcements);
+                    #[cfg(target_os = "macos")]
+                    let nb = match socket_hook {
+                        Some(hook) => nb.with_socket_config(hook),
+                        None => nb,
+                    };
                     nb.build(
                         &ctx.packet_key,
                         multiaddresses,
@@ -440,6 +502,8 @@ impl Edgli {
             outgoing_ticket_indices,
             packet_public_key,
             egress,
+            network_egress,
+            peer_ips,
             #[cfg(all(feature = "pix-test", not(feature = "pix-curvy")))]
             chain_key: hopr_keys.chain_key,
             #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
@@ -503,6 +567,24 @@ impl Edgli {
     /// Derived from the packet key stored at construction time.
     pub fn me_peer_id(&self) -> String {
         self.packet_public_key.to_peerid_str()
+    }
+
+    /// Replaces the [`NetworkEgress`] nameservers, e.g. after a link change; fails without one or with none.
+    pub fn set_egress_nameservers(&self, nameservers: &[std::net::IpAddr]) -> Result<()> {
+        let Some(network_egress) = &self.network_egress else {
+            return Err(EdgliError::ConfigError(
+                "the node was built without a network egress".into(),
+            ));
+        };
+        network_egress.set_nameservers(nameservers)
+    }
+
+    /// Each announced peer's IPs by packet key; a `/dns*` address counts only once [`NetworkEgress`] resolved it.
+    pub fn announced_peer_ips(&self) -> HashMap<OffchainPublicKey, Vec<IpAddr>> {
+        self.peer_ips
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// `None` stops probing; takes effect live and leaves [`Edgli::set_cover_traffic`] alone.
@@ -758,7 +840,8 @@ impl Edgli {
                         )?;
                         let strategy = PixStrategy::new(upstream);
                         let deposit_cancel = strategy.deposit_cancel();
-                        let relayer_http = crate::pix_hold::relayer_http_client(&sub_cfg.pool)?;
+                        let relayer_http =
+                            crate::pix_hold::relayer_http_client(&sub_cfg.pool, &self.blokli)?;
                         // Without it, a closed session's allocation in flight is still submitted.
                         let pool = Arc::new(
                             CurvyDepositPool::with_http_client(
@@ -1093,6 +1176,46 @@ mod tests {
         ];
 
         assert!(probeable_addresses(addrs, false).is_empty());
+    }
+
+    #[test]
+    fn peer_ips_keep_each_leading_ip_once_and_skip_unresolved_names() {
+        let peer = *OffchainKeypair::random().public();
+        let peer_ips = PeerIps::default();
+        let addrs = [
+            ma("/ip4/203.0.113.5/udp/9091/quic-v1"),
+            ma("/ip4/203.0.113.5/tcp/9091"),
+            ma("/ip6/2001:db8::5/tcp/9091"),
+            ma("/dns4/peer.example/tcp/9091"),
+        ];
+
+        record_peer_ips(&peer_ips, &PeerId::from(peer), &addrs);
+
+        let expected: Vec<IpAddr> = vec![
+            "203.0.113.5".parse().unwrap(),
+            "2001:db8::5".parse().unwrap(),
+        ];
+        assert_eq!(peer_ips.read().unwrap().get(&peer), Some(&expected));
+    }
+
+    #[test]
+    fn peer_ips_follow_the_latest_announcement() {
+        let peer = *OffchainKeypair::random().public();
+        let peer_ips = PeerIps::default();
+
+        record_peer_ips(
+            &peer_ips,
+            &PeerId::from(peer),
+            &[ma("/ip4/203.0.113.5/tcp/9091")],
+        );
+        record_peer_ips(
+            &peer_ips,
+            &PeerId::from(peer),
+            &[ma("/ip4/198.51.100.9/tcp/9091")],
+        );
+
+        let expected: Vec<IpAddr> = vec!["198.51.100.9".parse().unwrap()];
+        assert_eq!(peer_ips.read().unwrap().get(&peer), Some(&expected));
     }
 
     #[test]

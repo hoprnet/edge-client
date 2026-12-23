@@ -15,9 +15,10 @@ type DepositAddress = <PoolKeypair as Keypair>::Public;
 /// Pings an HTTP/2 relayer connection this often while calls are in flight, and drops it after one unanswered ping.
 const RELAYER_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The Curvy pool's HTTP client; with `relayer_via` the relayer host resolves to that local address.
+/// The Curvy pool's HTTP client: via `relayer_via` when set, else through the Blokli endpoint's interface.
 pub(crate) fn relayer_http_client(
     pool: &crate::strategy::PixEntryPool,
+    blokli: &crate::endpoint::BlokliEndpoint,
 ) -> crate::errors::Result<reqwest::Client> {
     use crate::errors::EdgliError;
     use crate::strategy::PixCurvySubmission;
@@ -41,7 +42,15 @@ pub(crate) fn relayer_http_client(
             ));
         }
         // An idle connection outlives the route it was opened on and hangs the next relayer call until keepalive gives up.
-        (_, None) => reqwest::Client::builder().pool_max_idle_per_host(0),
+        (_, None) => {
+            let builder = reqwest::Client::builder().pool_max_idle_per_host(0);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let builder = match &blokli.interface {
+                Some(interface) => builder.interface(interface),
+                None => builder,
+            };
+            builder
+        }
     };
     builder.build().map_err(|error| {
         EdgliError::ConfigError(format!("building the Curvy HTTP client: {error}"))
@@ -122,6 +131,10 @@ where
     type Error = P::Error;
     type Receipt = P::Receipt;
     type PoolDepositData = P::PoolDepositData;
+
+    fn pool_id(&self) -> hopr_lib::api::chain::PixPoolId {
+        self.inner.pool_id()
+    }
 
     async fn generate_deposit_data(
         &self,
@@ -256,6 +269,12 @@ mod relayer_route_tests {
         Ok((addr, accepted))
     }
 
+    fn unbound_blokli() -> anyhow::Result<crate::endpoint::BlokliEndpoint> {
+        Ok(crate::endpoint::BlokliEndpoint::new(
+            "http://blokli.test".parse()?,
+        ))
+    }
+
     fn pool_via(via: std::net::SocketAddr) -> anyhow::Result<PixEntryPool> {
         Ok(PixEntryPool {
             submission: PixCurvySubmission::Relayer("http://relayer.test".parse()?),
@@ -267,7 +286,7 @@ mod relayer_route_tests {
     #[tokio::test]
     async fn concurrent_relayer_calls_share_one_connection() -> anyhow::Result<()> {
         let (addr, accepted) = listener(true).await?;
-        let http = relayer_http_client(&pool_via(addr)?)?;
+        let http = relayer_http_client(&pool_via(addr)?, &unbound_blokli()?)?;
         let calls = (0..4).map(|_| {
             http.get("http://relayer.test/quote")
                 .timeout(Duration::from_millis(500))
@@ -281,7 +300,7 @@ mod relayer_route_tests {
     #[tokio::test]
     async fn a_closed_connection_is_replaced_without_waiting() -> anyhow::Result<()> {
         let (addr, accepted) = listener(false).await?;
-        let http = relayer_http_client(&pool_via(addr)?)?;
+        let http = relayer_http_client(&pool_via(addr)?, &unbound_blokli()?)?;
         for _ in 0..2 {
             let call = http.get("http://relayer.test/networks").send();
             tokio::time::timeout(Duration::from_secs(2), call)
@@ -299,7 +318,7 @@ mod relayer_route_tests {
             relayer_via: Some("127.0.0.1:1".parse()?),
             ..PixEntryPool::default()
         };
-        assert!(relayer_http_client(&pool).is_err());
+        assert!(relayer_http_client(&pool, &unbound_blokli()?).is_err());
         Ok(())
     }
 
@@ -315,7 +334,10 @@ mod relayer_route_tests {
                 relayer_via: Some("127.0.0.1:1".parse()?),
                 ..PixEntryPool::default()
             };
-            assert!(relayer_http_client(&pool).is_err(), "{url} was accepted");
+            assert!(
+                relayer_http_client(&pool, &unbound_blokli()?).is_err(),
+                "{url} was accepted"
+            );
         }
         Ok(())
     }
@@ -352,6 +374,10 @@ mod tests {
         type Error = GeneralError;
         type Receipt = ();
         type PoolDepositData = TestDepositData;
+
+        fn pool_id(&self) -> hopr_lib::api::chain::PixPoolId {
+            hopr_lib::api::chain::PixPoolId::new(7)
+        }
 
         async fn generate_deposit_data(
             &self,
@@ -444,10 +470,11 @@ mod tests {
     }
 
     fn deposit_data(id: PixAddressId) -> TestDepositData {
-        TestDepositData(PixDepositData {
+        TestDepositData(PixDepositData::new(
+            hopr_lib::api::chain::PixPoolId::new(7),
             id,
-            data: Box::new([]),
-        })
+            Vec::new(),
+        ))
     }
 
     async fn call(pool: Pool, call: RelayerCall) -> Result<(), GeneralError> {

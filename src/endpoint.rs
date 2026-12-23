@@ -92,6 +92,9 @@ pub struct BlokliEndpoint {
     /// Timeout for a single request to this endpoint, covering DNS, TCP, TLS, request and
     /// response. Raise it for endpoints reached over a high-latency link.
     pub request_timeout: std::time::Duration,
+    /// Interface the client's sockets are bound to, e.g. `en0`; `None` follows the routing table.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub interface: Option<String>,
 }
 
 impl BlokliEndpoint {
@@ -101,6 +104,8 @@ impl BlokliEndpoint {
             url,
             dns_override: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            interface: None,
         }
     }
 
@@ -113,6 +118,13 @@ impl BlokliEndpoint {
     /// Sets the request timeout, replacing any previously configured one.
     pub fn with_request_timeout(mut self, request_timeout: std::time::Duration) -> Self {
         self.request_timeout = request_timeout;
+        self
+    }
+
+    /// Binds the client's sockets to `interface`, replacing any previously configured one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn with_interface(mut self, interface: impl Into<String>) -> Self {
+        self.interface = Some(interface.into());
         self
     }
 
@@ -130,7 +142,12 @@ impl BlokliEndpoint {
 
     /// Builds a Blokli client for this endpoint.
     pub(crate) fn build_client(&self) -> BlokliClient {
-        create_blokli_client(self.to_client_config())
+        let client = create_blokli_client(self.to_client_config());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(interface) = &self.interface {
+            return client.with_interface(interface);
+        }
+        client
     }
 }
 
@@ -172,6 +189,15 @@ mod tests {
     fn to_client_config_without_override_uses_system_dns() {
         let config = test_endpoint().to_client_config();
         assert_eq!(config.dns_override, None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn endpoints_follow_the_routing_table_unless_bound() {
+        assert_eq!(test_endpoint().build_client().interface(), None);
+
+        let bound = test_endpoint().with_interface("en0");
+        assert_eq!(bound.build_client().interface(), Some("en0"));
     }
 
     #[test]

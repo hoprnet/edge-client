@@ -1768,12 +1768,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrayref"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
-
-[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2304,22 +2298,20 @@ dependencies = [
 
 [[package]]
 name = "blokli-client"
-version = "0.38.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6ed6653889d2898c9c9367176dc1ee5641d58353c8fbf1b11a9180c66802ea5"
+version = "0.38.3"
+source = "git+https://github.com/hoprnet/blokli-client?rev=f0c01ecd16b9178b67a628b5b293a0bc6101ab6a#f0c01ecd16b9178b67a628b5b293a0bc6101ab6a"
 dependencies = [
  "anyhow",
  "async-broadcast",
  "async-trait",
  "bytes",
- "chrono",
  "cynic",
  "cynic-codegen",
  "eventsource-client",
  "futures",
  "futures-time",
  "hex",
- "hopr-types 5.0.0",
+ "hopr-types",
  "http",
  "indexmap 2.14.2",
  "launchdarkly-sdk-transport",
@@ -2331,6 +2323,7 @@ dependencies = [
  "smart-default",
  "strum",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tracing",
  "url",
@@ -2986,22 +2979,6 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "curve25519-dalek-derive",
- "digest 0.10.7",
- "fiat-crypto 0.2.9",
- "rustc_version 0.4.1",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "curve25519-dalek"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
@@ -3010,7 +2987,7 @@ dependencies = [
  "cpufeatures 0.3.1",
  "curve25519-dalek-derive",
  "digest 0.11.3",
- "fiat-crypto 0.3.0",
+ "fiat-crypto",
  "rand_core 0.10.1",
  "rustc_version 0.4.1",
  "serde",
@@ -3081,7 +3058,7 @@ dependencies = [
  "crypto-bigint 0.7.10",
  "ctr",
  "getrandom 0.2.17",
- "hkdf 0.13.0",
+ "hkdf",
  "hmac 0.13.0",
  "num-bigint 0.5.1",
  "serde",
@@ -3587,16 +3564,6 @@ dependencies = [
 
 [[package]]
 name = "ed25519"
-version = "2.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
-dependencies = [
- "pkcs8 0.10.2",
- "signature 2.2.0",
-]
-
-[[package]]
-name = "ed25519"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
@@ -3608,26 +3575,12 @@ dependencies = [
 
 [[package]]
 name = "ed25519-dalek"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
-dependencies = [
- "curve25519-dalek 4.1.3",
- "ed25519 2.2.3",
- "serde",
- "sha2 0.10.9",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "ed25519-dalek"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.1.0",
- "ed25519 3.0.0",
+ "curve25519-dalek",
+ "ed25519",
  "keccak 0.2.2",
  "rand_core 0.10.1",
  "serde",
@@ -3640,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "edgli"
-version = "5.4.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "async-signal",
@@ -3653,6 +3606,7 @@ dependencies = [
  "console-subscriber",
  "cynic",
  "futures",
+ "hickory-resolver",
  "hopr-chain-connector",
  "hopr-ct-full-network",
  "hopr-lib",
@@ -3661,7 +3615,8 @@ dependencies = [
  "hopr-ticket-manager",
  "hopr-transport-p2p",
  "mimalloc",
- "multiaddr 0.19.1",
+ "multiaddr",
+ "nix",
  "opentelemetry 0.32.0",
  "opentelemetry-otlp",
  "opentelemetry_sdk 0.32.1",
@@ -3735,7 +3690,7 @@ dependencies = [
  "digest 0.11.3",
  "ff 0.14.0",
  "group 0.14.0",
- "hkdf 0.13.0",
+ "hkdf",
  "hybrid-array",
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
@@ -3921,12 +3876,6 @@ dependencies = [
  "rand_core 0.10.1",
  "subtle",
 ]
-
-[[package]]
-name = "fiat-crypto"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fiat-crypto"
@@ -4604,15 +4553,6 @@ dependencies = [
 
 [[package]]
 name = "hkdf"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
-dependencies = [
- "hmac 0.12.1",
-]
-
-[[package]]
-name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
@@ -4640,9 +4580,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-api"
-version = "7.0.0"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8974e40209ac56db6b73ccf7deb82e8d30175e5f1b0e7ab3c47cf9bacbfa5e02"
+checksum = "8525d28774c9372a6ccb592068b1ffc75472e0713ca93cfc6d51811fdee5dca0"
 dependencies = [
  "async-trait",
  "atomic_enum",
@@ -4650,8 +4590,8 @@ dependencies = [
  "chrono",
  "futures",
  "futures-concurrency",
- "hopr-types 7.0.0",
- "libp2p-identity 0.3.1",
+ "hopr-types",
+ "libp2p-identity",
  "num_enum",
  "serde",
  "serde_bytes",
@@ -4680,9 +4620,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-chain-connector"
-version = "0.38.0"
+version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3acc14c70ef05d3c4adb8fbb3197d6789836d6505e29b1582efd39dd11cbc3bd"
+checksum = "006876c50b8cf801f379bdbed65a3cf5a0bab09ad8841a8f9efa6e99e43edf01"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4712,15 +4652,15 @@ dependencies = [
 
 [[package]]
 name = "hopr-crypto-packet"
-version = "2.4.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+version = "2.5.0"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "bimap",
  "bytes",
  "const-hex",
  "flagset",
  "hopr-protocol-pix",
- "hopr-types 7.0.0",
+ "hopr-types",
  "hopr-utilities",
  "serde",
  "serde_bytes",
@@ -4732,9 +4672,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-ct-full-network"
-version = "0.13.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b2da1489517d6f094404968d7186d67e898b7c94b13579b160976716d26228a"
+checksum = "363a31f2e87e1bf21c6b5931cfcb9e07c1395536dbdddb609d7be3c3faacebaf"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -4751,8 +4691,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-lib"
-version = "5.0.0-rc.10"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+version = "5.0.0-rc.16"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -4792,12 +4732,49 @@ dependencies = [
 ]
 
 [[package]]
-name = "hopr-network-graph"
+name = "hopr-libp2p-quic"
 version = "0.14.0"
+source = "git+https://github.com/hoprnet/rust-libp2p?rev=bb7ce112ec42d7c0065a417eb1271dac916020c2#bb7ce112ec42d7c0065a417eb1271dac916020c2"
+dependencies = [
+ "futures",
+ "futures-timer",
+ "if-watch",
+ "libp2p-core",
+ "libp2p-identity",
+ "libp2p-tls",
+ "quinn",
+ "quinn-proto",
+ "rand 0.10.5",
+ "ring",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hopr-libp2p-tcp"
+version = "0.45.0"
+source = "git+https://github.com/hoprnet/rust-libp2p?rev=bb7ce112ec42d7c0065a417eb1271dac916020c2#bb7ce112ec42d7c0065a417eb1271dac916020c2"
+dependencies = [
+ "futures",
+ "futures-timer",
+ "if-watch",
+ "libc",
+ "libp2p-core",
+ "socket2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hopr-network-graph"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7da363e1b2358c2ab81c3e5767135f8aec2c0d95f0d479485f32d249da9ff258"
+checksum = "7ae6c38720278ee5c540ce65c4efdc1dbfa8bb0c65dfcb2e740dc97ce6c29cf4"
 dependencies = [
  "anyhow",
+ "auto_impl",
  "bimap",
  "futures",
  "futures-time",
@@ -4821,11 +4798,11 @@ dependencies = [
 [[package]]
 name = "hopr-protocol-app"
 version = "1.3.1"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "bytes",
  "hopr-crypto-packet",
- "hopr-types 7.0.0",
+ "hopr-types",
  "serde",
  "strum",
  "thiserror 2.0.21",
@@ -4833,8 +4810,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-hopr"
-version = "6.7.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+version = "7.0.0"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4863,14 +4840,14 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-pix"
-version = "0.3.1"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+version = "0.5.0"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "ahash",
  "auto_impl",
  "const-hex",
  "elliptic-curve-tools",
- "hopr-types 7.0.0",
+ "hopr-types",
  "hopr-utilities",
  "moka",
  "parking_lot 0.12.5",
@@ -4886,8 +4863,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-session"
-version = "2.1.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+version = "3.0.0"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "aquamarine",
  "asynchronous-codec",
@@ -4896,11 +4873,10 @@ dependencies = [
  "bytes",
  "dashmap",
  "futures",
- "futures-concurrency",
  "futures-time",
  "hashbrown 0.17.1",
  "hopr-crypto-packet",
- "hopr-types 7.0.0",
+ "hopr-types",
  "hopr-utilities",
  "lazy_static",
  "parking_lot 0.12.5",
@@ -4918,7 +4894,7 @@ dependencies = [
 [[package]]
 name = "hopr-protocol-start"
 version = "5.0.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "aquamarine",
  "flagset",
@@ -4933,9 +4909,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-strategy"
-version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0d1a592f53e292079cd51bd669bed85d33f5e69030a4b65fef1f088e8b333e0"
+version = "15.0.0"
+source = "git+https://github.com/hoprnet/hopr-strategy?rev=7be2db515ad2ee8121552bba021fd43c07015b70#7be2db515ad2ee8121552bba021fd43c07015b70"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4980,9 +4955,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-ticket-manager"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57d3305e1b6eaeb28d8f54d8bba6376271ca1d20b6bce120440dd5211fea8c03"
+checksum = "78623cf3d62657e839f9e59a276cf558399b4080d6bb1b2fd5365dc521958d1a"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5003,8 +4978,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport"
-version = "0.59.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+version = "0.68.0"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5021,6 +4996,7 @@ dependencies = [
  "halfbrown",
  "hopr-api",
  "hopr-crypto-packet",
+ "hopr-network-graph",
  "hopr-protocol-app",
  "hopr-protocol-hopr",
  "hopr-protocol-pix",
@@ -5035,7 +5011,7 @@ dependencies = [
  "lazy_static",
  "libp2p",
  "moka",
- "multiaddr 0.19.1",
+ "multiaddr",
  "parking_lot 0.12.5",
  "proc-macro-regex",
  "rand 0.10.5",
@@ -5053,11 +5029,11 @@ dependencies = [
 [[package]]
 name = "hopr-transport-mixer"
 version = "1.0.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "futures",
  "futures-timer",
- "hopr-types 7.0.0",
+ "hopr-types",
  "humantime-serde",
  "lazy_static",
  "parking_lot 0.12.5",
@@ -5070,9 +5046,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-p2p"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "781a6996402b9a5d4a5da0ea81e692c3184350925e1fba6977c6c0e839d9f8b1"
+version = "0.17.1"
+source = "git+https://github.com/hoprnet/hopr-impls?rev=9dbb2f2324d0a52ec973f4611bc945df834639f2#9dbb2f2324d0a52ec973f4611bc945df834639f2"
 dependencies = [
  "async-broadcast",
  "async-trait",
@@ -5083,6 +5058,8 @@ dependencies = [
  "futures-timer",
  "hickory-resolver",
  "hopr-api",
+ "hopr-libp2p-quic",
+ "hopr-libp2p-tcp",
  "hopr-utilities",
  "libp2p",
  "libp2p-stream",
@@ -5096,8 +5073,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-probe"
-version = "0.9.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+version = "0.12.0"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5123,8 +5100,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-session"
-version = "0.40.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+version = "0.43.0"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5158,7 +5135,7 @@ dependencies = [
 [[package]]
 name = "hopr-transport-tag-allocator"
 version = "0.3.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "hopr-protocol-app",
  "serde",
@@ -5169,61 +5146,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-types"
-version = "5.0.0"
+version = "7.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4e349732219ccec165d89c6c0c49905a0016240c0af6eb4b32452a9d3545363"
-dependencies = [
- "aes",
- "aquamarine",
- "ark-bn254 0.6.0",
- "ark-ec 0.6.0",
- "ark-ff 0.6.0",
- "ark-serialize 0.6.0",
- "arrayvec",
- "async-trait",
- "babyjubjub-ec",
- "bigdecimal",
- "blake3",
- "chacha20",
- "chrono",
- "cipher",
- "const-hex",
- "ctr",
- "curve25519-dalek 5.1.0",
- "digest 0.11.3",
- "ed25519-dalek 3.0.0",
- "elliptic-curve 0.14.3",
- "float-cmp",
- "hash2curve",
- "hex-literal",
- "hybrid-array",
- "k256 0.14.0",
- "lazy_static",
- "libp2p-identity 0.2.14",
- "multiaddr 0.18.2",
- "num_enum",
- "poly1305",
- "primitive-types 0.14.0",
- "rand 0.10.5",
- "rayon",
- "regex",
- "secp256k1 0.31.1",
- "sha2 0.11.3",
- "sha3 0.12.0",
- "smart-default",
- "strum",
- "subtle",
- "thiserror 2.0.21",
- "tracing",
- "typenum",
- "zeroize",
-]
-
-[[package]]
-name = "hopr-types"
-version = "7.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1af7391c930f7f0ec6255d0824f77f158cc2e26e7da315189dc4290a2d63eeb"
+checksum = "c1b51bdf74a8cd46e27beb5c11f1ca7ef9ec6f3316a78c9489b0e85b24aed5ad"
 dependencies = [
  "aes",
  "anyhow",
@@ -5242,9 +5167,9 @@ dependencies = [
  "cipher",
  "const-hex",
  "ctr",
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "digest 0.11.3",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "elliptic-curve 0.14.3",
  "float-cmp",
  "hash2curve",
@@ -5253,8 +5178,8 @@ dependencies = [
  "hybrid-array",
  "k256 0.14.0",
  "lazy_static",
- "libp2p-identity 0.3.1",
- "multiaddr 0.19.1",
+ "libp2p-identity",
+ "multiaddr",
  "num_enum",
  "opentelemetry 0.33.1",
  "opentelemetry-prometheus-text-exporter",
@@ -5285,9 +5210,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-utilities"
-version = "0.23.0"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a8276c5885ec6930e94e15e39f276e216f5907357aebf91b4f38590b1a9fff2"
+checksum = "0bb60cb6495d501b718595549c965aa08f65e6f4d4707e629363a58e26e11445"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -5304,12 +5229,12 @@ dependencies = [
  "futures-time",
  "hickory-resolver",
  "hopr-api",
- "hopr-types 7.0.0",
+ "hopr-types",
  "indexmap 2.14.2",
  "lazy_static",
  "libc",
- "libp2p-identity 0.3.1",
- "multiaddr 0.19.1",
+ "libp2p-identity",
+ "multiaddr",
  "pin-project",
  "rand 0.10.5",
  "rayon",
@@ -5327,7 +5252,7 @@ dependencies = [
 [[package]]
 name = "hopr-utils-tracing"
 version = "0.1.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
 dependencies = [
  "crossfire",
  "futures",
@@ -6086,7 +6011,7 @@ dependencies = [
  "libp2p-core",
  "libp2p-dns",
  "libp2p-identify",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-mdns",
  "libp2p-metrics",
  "libp2p-noise",
@@ -6096,7 +6021,7 @@ dependencies = [
  "libp2p-tcp",
  "libp2p-upnp",
  "libp2p-yamux",
- "multiaddr 0.19.1",
+ "multiaddr",
  "pin-project",
  "rw-stream-sink",
  "thiserror 2.0.21",
@@ -6109,7 +6034,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3074eaa93c889a9f56e5e4ecbbb8a5213652b22af0a1d880504345f2bd8768c4"
 dependencies = [
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-swarm",
 ]
 
@@ -6125,7 +6050,7 @@ dependencies = [
  "futures-bounded",
  "futures-timer",
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-request-response",
  "libp2p-swarm",
  "prost",
@@ -6144,7 +6069,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11b98b22c89fc70113a8988db523b0715e299c804e08da7eb20b8440b8249833"
 dependencies = [
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-swarm",
 ]
 
@@ -6158,8 +6083,8 @@ dependencies = [
  "fnv",
  "futures",
  "futures-timer",
- "libp2p-identity 0.3.1",
- "multiaddr 0.19.1",
+ "libp2p-identity",
+ "multiaddr",
  "multihash",
  "multistream-select",
  "parking_lot 0.12.5",
@@ -6182,7 +6107,7 @@ dependencies = [
  "futures",
  "hickory-resolver",
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "parking_lot 0.12.5",
  "smallvec",
  "tracing",
@@ -6200,7 +6125,7 @@ dependencies = [
  "futures-bounded",
  "futures-timer",
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-swarm",
  "prost",
  "prost-codec",
@@ -6211,31 +6136,13 @@ dependencies = [
 
 [[package]]
 name = "libp2p-identity"
-version = "0.2.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9525f3831544f7ae497bde79adf114ef127b0fbbb97edbbf692a80408636421c"
-dependencies = [
- "bs58",
- "ed25519-dalek 2.2.0",
- "hkdf 0.12.4",
- "multihash",
- "prost",
- "rand 0.8.8",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "libp2p-identity"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4af6ad75465f6bf26a1001ddbf6f2b6b84a4673bf6de289f68cdbb1430098627"
 dependencies = [
  "bs58",
- "ed25519-dalek 3.0.0",
- "hkdf 0.13.0",
+ "ed25519-dalek",
+ "hkdf",
  "multihash",
  "prost",
  "rand 0.10.5",
@@ -6256,7 +6163,7 @@ dependencies = [
  "hickory-proto",
  "if-watch",
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-swarm",
  "rand 0.10.5",
  "smallvec",
@@ -6274,7 +6181,7 @@ dependencies = [
  "futures",
  "libp2p-core",
  "libp2p-identify",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-swarm",
  "pin-project",
  "prometheus-client",
@@ -6292,8 +6199,8 @@ dependencies = [
  "futures",
  "getrandom 0.3.4",
  "libp2p-core",
- "libp2p-identity 0.3.1",
- "multiaddr 0.19.1",
+ "libp2p-identity",
+ "multiaddr",
  "multihash",
  "prost",
  "rand 0.10.5",
@@ -6315,7 +6222,7 @@ dependencies = [
  "futures-timer",
  "if-watch",
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-tls",
  "quinn",
  "quinn-proto",
@@ -6336,7 +6243,7 @@ dependencies = [
  "futures",
  "futures-bounded",
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-swarm",
  "rand 0.10.5",
  "smallvec",
@@ -6351,7 +6258,7 @@ checksum = "f601608210b097bfd4433de5fd262fdfddc89b70ebdb00fb7f2f10c2f5ffb677"
 dependencies = [
  "futures",
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-swarm",
  "rand 0.10.5",
  "tracing",
@@ -6370,7 +6277,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hashlink",
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "libp2p-swarm-derive",
  "multistream-select",
  "rand 0.10.5",
@@ -6417,7 +6324,7 @@ dependencies = [
  "futures",
  "futures-rustls",
  "libp2p-core",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "rcgen",
  "ring",
  "rustls",
@@ -6602,6 +6509,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "merlin"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6677,25 +6593,6 @@ dependencies = [
 
 [[package]]
 name = "multiaddr"
-version = "0.18.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe6351f60b488e04c1d21bc69e56b89cb3f5e8f5d22557d6e8031bdfd79b6961"
-dependencies = [
- "arrayref",
- "byteorder",
- "data-encoding",
- "libp2p-identity 0.2.14",
- "multibase",
- "multihash",
- "percent-encoding",
- "serde",
- "static_assertions",
- "unsigned-varint",
- "url",
-]
-
-[[package]]
-name = "multiaddr"
 version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd707c05eadfb37577f01cbec206726feeecf0b9edea259aee6fc9bc541ee253"
@@ -6703,7 +6600,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "data-encoding",
- "libp2p-identity 0.3.1",
+ "libp2p-identity",
  "multibase",
  "multihash",
  "percent-encoding",
@@ -6840,6 +6737,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -9003,7 +8901,7 @@ dependencies = [
  "aes-gcm",
  "blake2 0.11.0",
  "chacha20poly1305",
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "getrandom 0.4.3",
  "ring",
  "rustc_version 0.4.1",
@@ -10284,7 +10182,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "rand_core 0.10.1",
  "zeroize",
 ]
