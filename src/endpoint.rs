@@ -137,14 +137,17 @@ impl BlokliEndpoint {
             url: self.url.clone(),
             dns_override: self.dns_override.map(|o| (o.ip, o.port)),
             request_timeout: self.request_timeout,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            interface: self.interface.clone(),
         }
     }
 
     /// Builds a Blokli client for this endpoint.
     pub(crate) fn build_client(&self) -> BlokliClient {
-        create_blokli_client(self.to_client_config())
+        let client = create_blokli_client(self.to_client_config());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(interface) = &self.interface {
+            return client.with_interface(interface);
+        }
+        client
     }
 }
 
@@ -191,10 +194,10 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn endpoints_follow_the_routing_table_unless_bound() {
-        assert_eq!(test_endpoint().to_client_config().interface, None);
+        assert_eq!(test_endpoint().build_client().interface(), None);
 
         let bound = test_endpoint().with_interface("en0");
-        assert_eq!(bound.to_client_config().interface.as_deref(), Some("en0"));
+        assert_eq!(bound.build_client().interface(), Some("en0"));
     }
 
     #[test]

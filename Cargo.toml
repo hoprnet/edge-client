@@ -126,9 +126,9 @@ hopr-lib = { git = "https://github.com/hoprnet/hoprnet", branch = "master", feat
   "serde",
 ] }
 # Version requirements are kept compatible with the pinned hoprnet rev's own workspace Cargo.toml -- a skew here puts two `hopr-api` majors on either side of the strategy boundary, which are two unrelated traits.
-hopr-chain-connector = { version = "0.40.0", features = ["runtime-tokio"] }
+hopr-chain-connector = { version = "0.39.0", features = ["runtime-tokio"] }
 hopr-ct-full-network = { version = "0.17.0" }
-hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "fa9ea73b1f1c9b91f9da847e633a9e681b120df2", features = [
+hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "7be2db515ad2ee8121552bba021fd43c07015b70", features = [
   "strategy-auto-approval",
   "strategy-channel-lifecycle",
 ] }
@@ -137,8 +137,8 @@ hopr-network-graph = { version = "0.18.0" }
 hopr-transport-p2p = { version = "0.17.1" }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
-# Named directly only to classify failures (`EdgliError::failure_kind`); the connector keeps these types private.
-blokli-client = { version = "0.38.2", default-features = false }
+# Named directly to classify failures (`EdgliError::failure_kind`), which the connector keeps private, and to require `BlokliClient::with_interface`.
+blokli-client = { version = "0.38.3", default-features = false }
 cynic = { version = "3.14.0", default-features = false, features = [
   "http-reqwest",
 ] }
@@ -158,7 +158,7 @@ mimalloc = { version = "0.1.52", default-features = false, features = [
 # The failure classification tests build a `serde_json::Error`, also without the `blokli` feature.
 serde_json = "1"
 # `testing` provides the blokli test emulator used by the src/blokli.rs unit tests. Same version as the normal dependency above, or the tests link a second copy of the connector.
-hopr-chain-connector = { version = "0.40.0", features = [
+hopr-chain-connector = { version = "0.39.0", features = [
   "runtime-tokio",
   "testing",
 ] }
@@ -167,7 +167,7 @@ hopr-chain-connector = { version = "0.40.0", features = [
 tokio = { version = "1.53.2", features = ["full", "test-util"] }
 tempfile = "3.27.0"
 # `testing` exposes the node adapters the reclaim test runs the unchanged lifecycle strategy on.
-hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "fa9ea73b1f1c9b91f9da847e633a9e681b120df2", features = [
+hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "7be2db515ad2ee8121552bba021fd43c07015b70", features = [
   "strategy-auto-approval",
   "strategy-channel-lifecycle",
   "testing",
@@ -186,11 +186,5 @@ debug-assertions = true
 
 # Socket config hook and interface binding (CORE-1581); drop once released upstream.
 [patch.crates-io]
-blokli-client = { git = "https://github.com/hoprnet/blokli-client", rev = "ee9bf4f20fade79f7e4e9af1514495f8a7095e3c" }
-hopr-chain-connector = { git = "https://github.com/hoprnet/hopr-impls", rev = "5c78db6927803c5e8fab1e3253b2cd1f05046e8f" }
-hopr-transport-p2p = { git = "https://github.com/hoprnet/hopr-impls", rev = "5c78db6927803c5e8fab1e3253b2cd1f05046e8f" }
-libp2p = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
-libp2p-core = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
-libp2p-quic = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
-libp2p-swarm = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
-libp2p-tcp = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
+blokli-client = { git = "https://github.com/hoprnet/blokli-client", rev = "f0c01ecd16b9178b67a628b5b293a0bc6101ab6a" }
+hopr-transport-p2p = { git = "https://github.com/hoprnet/hopr-impls", rev = "9dbb2f2324d0a52ec973f4611bc945df834639f2" }
