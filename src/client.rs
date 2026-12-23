@@ -579,9 +579,7 @@ impl Edgli {
         network_egress.set_nameservers(nameservers)
     }
 
-    /// The IP addresses each announced peer's addresses resolved to, keyed by its packet key.
-    ///
-    /// A `/dns*` address counts only once [`NetworkEgress`] resolved it; without egress it adds none.
+    /// Each announced peer's IPs by packet key; a `/dns*` address counts only once [`NetworkEgress`] resolved it.
     pub fn announced_peer_ips(&self) -> HashMap<OffchainPublicKey, Vec<IpAddr>> {
         self.peer_ips
             .read()
