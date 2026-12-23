@@ -11,8 +11,14 @@ use serde_json::json;
 
 use alloy::primitives::{Address, U256, hex};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::RefuelEgress;
 use super::order::Order;
 use super::{BUY_NATIVE, Error, RefuelConfig, XHOPR_TOKEN};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::egress::{self, InterfaceResolver};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use hickory_resolver::config::NameServerConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCOUNT_ORDERS_LIMIT: u32 = 10;
@@ -66,6 +72,18 @@ struct ApiErrorBody {
     description: String,
 }
 
+/// Resolves the orderbook host over `interface` too, as the system resolver's sockets may leave outside it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bind_with_dns(
+    builder: reqwest::ClientBuilder,
+    interface: &str,
+    nameservers: Vec<NameServerConfig>,
+) -> Result<reqwest::ClientBuilder, Error> {
+    let resolver = InterfaceResolver::new(interface, nameservers)
+        .map_err(|error| Error::Egress(Box::new(error)))?;
+    Ok(builder.interface(interface).dns_resolver(resolver))
+}
+
 /// Every hook carries an appData hash of its own, so "ours" is the appCode inside the stored document.
 fn is_ours(order: &OrderRecord, app_code: &str) -> bool {
     order
@@ -109,10 +127,22 @@ impl Client {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(cfg.request_timeout);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let builder = match &cfg.interface {
-            Some(interface) => builder.interface(interface),
+        let builder = match &cfg.egress {
             None => builder,
+            Some(RefuelEgress::Interface(interface)) => builder.interface(interface),
+            Some(RefuelEgress::InterfaceWithDns {
+                interface,
+                nameservers,
+            }) => {
+                let nameservers = egress::nameserver_configs(nameservers)
+                    .map_err(|error| Error::Egress(Box::new(error)))?;
+                bind_with_dns(builder, interface, nameservers)?
+            }
         };
+        Self::build(builder, cfg)
+    }
+
+    fn build(builder: reqwest::ClientBuilder, cfg: &RefuelConfig) -> Result<Self, Error> {
         let http = builder.build().map_err(Error::CowUnreachable)?;
         Ok(Self {
             http,
@@ -439,6 +469,54 @@ mod tests {
             );
         }
         assert!(matches!(once(closed).await, Err(Error::CowUnreachable(_))));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_egress_with_dns_needs_a_nameserver() {
+        let cfg = RefuelConfig {
+            egress: Some(RefuelEgress::InterfaceWithDns {
+                interface: "lo".into(),
+                nameservers: Vec::new(),
+            }),
+            ..RefuelConfig::new("test")
+        };
+        assert!(matches!(Client::new(&cfg), Err(Error::Egress(_))));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn the_orderbook_host_resolves_through_the_egress_nameservers() {
+        #[cfg(target_os = "macos")]
+        const LOOPBACK_INTERFACE: &str = "lo0";
+        #[cfg(target_os = "linux")]
+        const LOOPBACK_INTERFACE: &str = "lo";
+        let nameserver = crate::egress::dns_stub::serve(std::net::Ipv4Addr::LOCALHOST).await;
+        let orderbook = stub::serve(|request| match request.path.as_str() {
+            "/orders/0xab" => (200, r#"{"uid":"0xab","status":"open","validTo":7}"#.into()),
+            _ => (404, String::new()),
+        })
+        .await;
+        // Unknown to the system resolver, so only the stub nameserver can answer it.
+        let api_url = format!("http://orderbook.test:{}", orderbook.port().unwrap());
+        let cfg = RefuelConfig {
+            api_url: api_url.parse().unwrap(),
+            ..RefuelConfig::new("test")
+        };
+        let builder = bind_with_dns(
+            reqwest::Client::builder().no_proxy(),
+            LOOPBACK_INTERFACE,
+            vec![crate::egress::dns_stub::nameserver(nameserver)],
+        )
+        .unwrap();
+        let client = Client::build(builder, &cfg).unwrap();
+
+        let url = format!("{}/orders/0xab", client.base);
+        let record = client
+            .once::<OrderRecord>(&|| client.http.get(&url))
+            .await
+            .unwrap();
+        assert_eq!(record.status, OrderStatus::Open);
     }
 
     /// Read-only against `HOPR_EDGE_COW_API_URL` (default production): the hook in the appData must raise the quoted fee.

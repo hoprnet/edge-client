@@ -439,7 +439,9 @@ impl Edgli {
         let peer_ips = PeerIps::default();
         let announced_peer_ips = peer_ips.clone();
         #[cfg(target_os = "macos")]
-        let socket_hook = network_egress.as_ref().map(BoundNetworkEgress::socket_hook);
+        let socket_hook = network_egress
+            .as_ref()
+            .and_then(BoundNetworkEgress::socket_hook);
         let builder = HoprBuilder
             .with_identity(chain_key, packet_key)
             .with_config(cfg)

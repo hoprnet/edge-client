@@ -22,6 +22,8 @@ mod stub;
 mod tx;
 
 use std::fmt::{self, Display};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hopr_lib::api::types::chain::errors::ChainTypesError;
@@ -94,9 +96,23 @@ pub struct RefuelConfig {
     pub request_timeout: Duration,
     /// Gap between two looks at a placed order.
     pub poll_interval: Duration,
-    /// Interface the orderbook calls leave through, e.g. `en0`; `None` follows the routing table.
+    /// Where the orderbook calls leave the host; `None` follows the routing table and system resolver.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub interface: Option<String>,
+    pub egress: Option<RefuelEgress>,
+}
+
+/// The interface the orderbook calls leave through, and how they resolve the orderbook host.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefuelEgress {
+    /// Through this interface, e.g. `en0`, resolving with the system resolver.
+    Interface(String),
+    /// Through `interface`, resolving through `nameservers` over `interface` as well, e.g. a VPN tunnel
+    /// and its DNS servers where the system resolver would ask them outside the tunnel; at least one.
+    InterfaceWithDns {
+        interface: String,
+        nameservers: Vec<IpAddr>,
+    },
 }
 
 impl RefuelConfig {
@@ -117,7 +133,7 @@ impl RefuelConfig {
             request_timeout: Duration::from_secs(20),
             poll_interval: Duration::from_secs(30),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            interface: None,
+            egress: None,
         }
     }
 }
@@ -160,6 +176,9 @@ pub enum Error {
         #[source]
         source: serde_json::Error,
     },
+    /// The [`RefuelEgress`] could not be set up, e.g. no nameservers or an unknown interface.
+    #[error("refuel egress: {0}")]
+    Egress(#[source] Box<EdgliError>),
     #[error("blokli error: {0}")]
     Blokli(#[source] Box<EdgliError>),
     #[error("blokli answer not understood: {what} {value:?}")]

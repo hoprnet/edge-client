@@ -13,7 +13,7 @@ use hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd;
 use hickory_resolver::net::runtime::{
     RuntimeProvider, TokioHandle, TokioRuntimeProvider, TokioTime,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use hopr_transport_p2p::socket2;
 use multiaddr::{Multiaddr, Protocol};
 
@@ -32,13 +32,19 @@ pub struct NetworkEgress {
     pub nameservers: Vec<IpAddr>,
 }
 
-/// An interface index, looked up once from its name.
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct InterfaceIndex(std::num::NonZeroU32);
+/// An interface sockets are bound to: by index on macOS, by name on Linux.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoundInterface {
+    #[cfg(target_os = "macos")]
+    index: std::num::NonZeroU32,
+    #[cfg(target_os = "linux")]
+    name: String,
+}
 
-#[cfg(target_os = "macos")]
-impl InterfaceIndex {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl BoundInterface {
+    #[cfg(target_os = "macos")]
     pub(crate) fn of(name: &str) -> Result<Self> {
         let index =
             nix::net::if_::if_nametoindex(name).map_err(|errno| EdgliError::InvalidSetting {
@@ -46,33 +52,66 @@ impl InterfaceIndex {
                 source: Box::new(errno),
             })?;
         std::num::NonZeroU32::new(index)
-            .map(Self)
+            .map(|index| Self { index })
             .ok_or_else(|| EdgliError::ConfigError(format!("interface {name} has no index")))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of(name: &str) -> Result<Self> {
+        // An empty name would unbind the socket instead.
+        if name.is_empty() {
+            return Err(EdgliError::ConfigError(
+                "egress interface needs a name".into(),
+            ));
+        }
+        Ok(Self { name: name.into() })
+    }
+
     /// Binds `socket` to this interface for traffic to or from `addr`.
-    pub(crate) fn bind(self, socket: &socket2::Socket, addr: SocketAddr) -> io::Result<()> {
+    pub(crate) fn bind(&self, socket: &socket2::Socket, addr: SocketAddr) -> io::Result<()> {
         // Loopback never leaves the host, and binding it to another interface breaks it.
         if addr.ip().is_loopback() {
             return Ok(());
         }
-        match addr {
-            SocketAddr::V4(_) => socket.bind_device_by_index_v4(Some(self.0)),
-            SocketAddr::V6(_) => socket.bind_device_by_index_v6(Some(self.0)),
-        }
+        #[cfg(target_os = "macos")]
+        return match addr {
+            SocketAddr::V4(_) => socket.bind_device_by_index_v4(Some(self.index)),
+            SocketAddr::V6(_) => socket.bind_device_by_index_v6(Some(self.index)),
+        };
+        #[cfg(target_os = "linux")]
+        return socket.bind_device(Some(self.name.as_bytes()));
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn socket_hook(self) -> hopr_transport_p2p::SocketConfigHook {
         Arc::new(move |socket, addr| self.bind(socket, addr))
     }
 }
 
-/// Tokio's DNS runtime, with every DNS socket bound like the node's other sockets.
+/// Tokio's DNS runtime, with every DNS socket bound to `interface` when one is set.
 #[derive(Clone)]
 struct EgressRuntimeProvider {
     tokio: TokioRuntimeProvider,
-    #[cfg(target_os = "macos")]
-    interface: InterfaceIndex,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    interface: Option<BoundInterface>,
+}
+
+impl EgressRuntimeProvider {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn new(interface: Option<&str>) -> Result<Self> {
+        Ok(Self {
+            tokio: TokioRuntimeProvider::default(),
+            interface: interface.map(BoundInterface::of).transpose()?,
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn bind(&self, socket: socket2::SockRef<'_>, addr: SocketAddr) -> io::Result<()> {
+        match &self.interface {
+            Some(interface) => interface.bind(&socket, addr),
+            None => Ok(()),
+        }
+    }
 }
 
 impl RuntimeProvider for EgressRuntimeProvider {
@@ -91,16 +130,16 @@ impl RuntimeProvider for EgressRuntimeProvider {
         bind_addr: Option<SocketAddr>,
         timeout: Option<Duration>,
     ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Tcp>>>> {
-        #[cfg(target_os = "macos")]
-        let interface = self.interface;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let provider = self.clone();
         Box::pin(async move {
             let socket = match server_addr {
                 SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
                 SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
             }?;
             // Before connect: the route is picked when the connection opens.
-            #[cfg(target_os = "macos")]
-            interface.bind(&socket2::SockRef::from(&socket), server_addr)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            provider.bind(socket2::SockRef::from(&socket), server_addr)?;
             if let Some(bind_addr) = bind_addr {
                 socket.bind(bind_addr)?;
             }
@@ -122,12 +161,12 @@ impl RuntimeProvider for EgressRuntimeProvider {
         local_addr: SocketAddr,
         _server_addr: SocketAddr,
     ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Udp>>>> {
-        #[cfg(target_os = "macos")]
-        let interface = self.interface;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let provider = self.clone();
         Box::pin(async move {
             let socket = tokio::net::UdpSocket::bind(local_addr).await?;
-            #[cfg(target_os = "macos")]
-            interface.bind(&socket2::SockRef::from(&socket), _server_addr)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            provider.bind(socket2::SockRef::from(&socket), _server_addr)?;
             Ok(socket)
         })
     }
@@ -142,11 +181,11 @@ pub(crate) struct BoundNetworkEgress {
 
 impl BoundNetworkEgress {
     pub(crate) fn new(egress: &NetworkEgress) -> Result<Self> {
-        let provider = EgressRuntimeProvider {
-            tokio: TokioRuntimeProvider::default(),
-            #[cfg(target_os = "macos")]
-            interface: InterfaceIndex::of(&egress.interface)?,
-        };
+        // Linux embedders route peer DNS by fwmark, so only macOS binds it.
+        #[cfg(target_os = "macos")]
+        let provider = EgressRuntimeProvider::new(Some(&egress.interface))?;
+        #[cfg(target_os = "linux")]
+        let provider = EgressRuntimeProvider::new(None)?;
         let resolver = build_resolver(provider.clone(), nameserver_configs(&egress.nameservers)?)?;
         Ok(Self {
             provider,
@@ -155,8 +194,11 @@ impl BoundNetworkEgress {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn socket_hook(&self) -> hopr_transport_p2p::SocketConfigHook {
-        self.provider.interface.socket_hook()
+    pub(crate) fn socket_hook(&self) -> Option<hopr_transport_p2p::SocketConfigHook> {
+        self.provider
+            .interface
+            .clone()
+            .map(BoundInterface::socket_hook)
     }
 
     /// Lookups already in flight finish on the old nameservers.
@@ -184,7 +226,7 @@ impl BoundNetworkEgress {
     }
 }
 
-fn nameserver_configs(nameservers: &[IpAddr]) -> Result<Vec<NameServerConfig>> {
+pub(crate) fn nameserver_configs(nameservers: &[IpAddr]) -> Result<Vec<NameServerConfig>> {
     if nameservers.is_empty() {
         return Err(EdgliError::ConfigError(
             "egress needs at least one nameserver".into(),
@@ -246,65 +288,42 @@ async fn resolve_peer_address<P: RuntimeProvider>(
         .collect()
 }
 
+/// Resolves an HTTP client's hosts through given nameservers, over sockets bound to the client's interface.
+#[cfg(all(feature = "cowswap", any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct InterfaceResolver(Resolver<EgressRuntimeProvider>);
+
+#[cfg(all(feature = "cowswap", any(target_os = "linux", target_os = "macos")))]
+impl InterfaceResolver {
+    pub(crate) fn new(interface: &str, nameservers: Vec<NameServerConfig>) -> Result<Self> {
+        let provider = EgressRuntimeProvider::new(Some(interface))?;
+        Ok(Self(build_resolver(provider, nameservers)?))
+    }
+}
+
+#[cfg(all(feature = "cowswap", any(target_os = "linux", target_os = "macos")))]
+impl reqwest::dns::Resolve for InterfaceResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let resolver = self.0.clone();
+        Box::pin(async move {
+            let lookup = resolver.lookup_ip(name.as_str()).await?;
+            // reqwest puts the URL's port in place of the 0.
+            let addrs: Vec<SocketAddr> = lookup.iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// A nameserver on 127.0.0.1 for tests, as the real ones sit on port 53.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use hickory_resolver::config::{ConnectionConfig, ProtocolConfig};
+pub(crate) mod dns_stub {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ProtocolConfig};
     use hickory_resolver::proto::op::Message;
     use hickory_resolver::proto::rr::{RData, Record, RecordType, rdata::A};
-    use std::net::Ipv4Addr;
-
-    #[cfg(target_os = "macos")]
-    const LOOPBACK_INTERFACE: &str = "lo0";
-
-    #[cfg(target_os = "macos")]
-    fn udp_socket(domain: socket2::Domain) -> socket2::Socket {
-        socket2::Socket::new(domain, socket2::Type::DGRAM, None).unwrap()
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn an_unknown_interface_is_refused() {
-        assert!(InterfaceIndex::of("no-such-interface0").is_err());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn loopback_addresses_stay_unbound() {
-        let interface = InterfaceIndex::of(LOOPBACK_INTERFACE).unwrap();
-        let hook = interface.socket_hook();
-
-        let v4 = udp_socket(socket2::Domain::IPV4);
-        hook(&v4, "127.0.0.1:9".parse().unwrap()).unwrap();
-        assert_eq!(v4.device_index_v4().unwrap(), None);
-
-        let v6 = udp_socket(socket2::Domain::IPV6);
-        hook(&v6, "[::1]:9".parse().unwrap()).unwrap();
-        assert_eq!(v6.device_index_v6().unwrap(), None);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn each_family_gets_its_own_binding() {
-        let interface = InterfaceIndex::of(LOOPBACK_INTERFACE).unwrap();
-        let hook = interface.socket_hook();
-
-        let v4 = udp_socket(socket2::Domain::IPV4);
-        hook(&v4, "0.0.0.0:9091".parse().unwrap()).unwrap();
-        assert_eq!(v4.device_index_v4().unwrap(), Some(interface.0));
-
-        let v6 = udp_socket(socket2::Domain::IPV6);
-        hook(&v6, "[2001:db8::1]:9091".parse().unwrap()).unwrap();
-        assert_eq!(v6.device_index_v6().unwrap(), Some(interface.0));
-    }
-
-    #[test]
-    fn egress_needs_a_nameserver() {
-        assert!(nameserver_configs(&[]).is_err());
-    }
 
     /// Answers every A query with `answer` and every other query with no records.
-    async fn serve_dns(answer: Ipv4Addr) -> SocketAddr {
+    pub(crate) async fn serve(answer: Ipv4Addr) -> SocketAddr {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         tokio::spawn(async move {
@@ -329,19 +348,99 @@ mod tests {
         addr
     }
 
-    async fn local_resolver(answer: Ipv4Addr) -> Resolver<EgressRuntimeProvider> {
-        let server = serve_dns(answer).await;
+    pub(crate) fn nameserver(server: SocketAddr) -> NameServerConfig {
         let mut udp = ConnectionConfig::new(ProtocolConfig::Udp);
         udp.port = server.port();
-        let nameserver = NameServerConfig::new(server.ip(), true, vec![udp]);
-        let provider = EgressRuntimeProvider {
-            tokio: TokioRuntimeProvider::default(),
-            #[cfg(target_os = "macos")]
-            interface: InterfaceIndex::of(LOOPBACK_INTERFACE).unwrap(),
-        };
-        build_resolver(provider, vec![nameserver]).unwrap()
+        NameServerConfig::new(server.ip(), true, vec![udp])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[cfg(target_os = "macos")]
+    const LOOPBACK_INTERFACE: &str = "lo0";
+    #[cfg(target_os = "linux")]
+    const LOOPBACK_INTERFACE: &str = "lo";
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn udp_socket(domain: socket2::Domain) -> socket2::Socket {
+        socket2::Socket::new(domain, socket2::Type::DGRAM, None).unwrap()
     }
 
+    #[cfg(target_os = "macos")]
+    fn bound_to(socket: &socket2::Socket, addr: SocketAddr) -> Option<u32> {
+        let index = match addr {
+            SocketAddr::V4(_) => socket.device_index_v4(),
+            SocketAddr::V6(_) => socket.device_index_v6(),
+        };
+        index.unwrap().map(std::num::NonZeroU32::get)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bound_to(socket: &socket2::Socket, _addr: SocketAddr) -> Option<String> {
+        let name = socket.device().unwrap();
+        name.map(|name| String::from_utf8(name).unwrap())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unknown_interface_is_refused() {
+        assert!(BoundInterface::of("no-such-interface0").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_empty_interface_name_is_refused() {
+        assert!(BoundInterface::of("").is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn loopback_addresses_stay_unbound() {
+        let interface = BoundInterface::of(LOOPBACK_INTERFACE).unwrap();
+        for (domain, addr) in [
+            (socket2::Domain::IPV4, "127.0.0.1:9"),
+            (socket2::Domain::IPV6, "[::1]:9"),
+        ] {
+            let socket = udp_socket(domain);
+            let addr = addr.parse().unwrap();
+            interface.bind(&socket, addr).unwrap();
+            assert_eq!(bound_to(&socket, addr), None, "{addr}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn each_family_gets_bound() {
+        let interface = BoundInterface::of(LOOPBACK_INTERFACE).unwrap();
+        #[cfg(target_os = "macos")]
+        let expected = Some(interface.index.get());
+        #[cfg(target_os = "linux")]
+        let expected = Some(LOOPBACK_INTERFACE.to_string());
+        for (domain, addr) in [
+            (socket2::Domain::IPV4, "0.0.0.0:9091"),
+            (socket2::Domain::IPV6, "[2001:db8::1]:9091"),
+        ] {
+            let socket = udp_socket(domain);
+            let addr = addr.parse().unwrap();
+            interface.bind(&socket, addr).unwrap();
+            assert_eq!(bound_to(&socket, addr), expected, "{addr}");
+        }
+    }
+
+    #[test]
+    fn egress_needs_a_nameserver() {
+        assert!(nameserver_configs(&[]).is_err());
+    }
+
+    async fn local_resolver(answer: Ipv4Addr) -> Resolver<EgressRuntimeProvider> {
+        let server = dns_stub::serve(answer).await;
+        let provider = EgressRuntimeProvider::new(Some(LOOPBACK_INTERFACE)).unwrap();
+        build_resolver(provider, vec![dns_stub::nameserver(server)]).unwrap()
+    }
     fn ma(s: &str) -> Multiaddr {
         s.parse().unwrap()
     }
