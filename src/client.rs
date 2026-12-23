@@ -641,7 +641,8 @@ impl Edgli {
     /// `base` with PIX switched on: the `UsePIX` capability added.
     ///
     /// Every other field of `base` is passed through, so the caller keeps control of routing,
-    /// SURB management and flow control.
+    /// SURB management, flow control and the deposit pool (`pix_pool`, the original pool by
+    /// default); see [`Self::with_pix_in`] to name the pool here.
     #[cfg(feature = "pix")]
     pub fn with_pix(
         &self,
@@ -651,6 +652,21 @@ impl Edgli {
 
         Ok(hopr_lib::HoprSessionClientConfig {
             capabilities: base.capabilities | hopr_lib::SessionCapability::UsePIX,
+            ..base
+        })
+    }
+
+    /// [`Self::with_pix`] for a Session settled in the deposit pool `pool`.
+    ///
+    /// The reactor needs a PIX strategy for that pool, and the Exit refuses a pool it does not serve.
+    #[cfg(feature = "pix")]
+    pub fn with_pix_in(
+        &self,
+        pool: crate::strategy::PixPoolId,
+        base: hopr_lib::HoprSessionClientConfig,
+    ) -> Result<hopr_lib::HoprSessionClientConfig> {
+        self.with_pix(hopr_lib::HoprSessionClientConfig {
+            pix_pool: pool,
             ..base
         })
     }
@@ -691,13 +707,10 @@ impl Edgli {
             hopr_strategy::channel_lifecycle::ChannelLifecycleConfig,
         )> = None;
         #[cfg(feature = "pix-curvy")]
-        let mut pix_float: Option<PixFloatHandle> = None;
+        let mut pix_pools = std::collections::BTreeMap::new();
+        // One entry per pool with a funding policy: the policy, whether it may reclaim, its multiplier.
         #[cfg(feature = "pix-curvy")]
-        let mut pix_deposits: Option<crate::PixDepositHold> = None;
-        #[cfg(feature = "pix-curvy")]
-        let mut pix_deposit_cancel: Option<crate::PixDepositCancel> = None;
-        #[cfg(feature = "pix-curvy")]
-        let mut pix_funding: Option<(super::strategy::PixFundingPolicy, bool, f64)> = None;
+        let mut pix_funding: Vec<(super::strategy::PixFundingPolicy, bool, f64)> = Vec::new();
         // Zero unless a funded PIX pool claims part of the Safe from the channels.
         let safe_reserve = crate::safe_policy::SafeReserve::default();
         let channel_freeze = crate::safe_policy::ChannelFreeze::default();
@@ -731,6 +744,7 @@ impl Edgli {
                     // Only trace of which pool this build picked, and anonymity differs between them -- worth logging.
                     tracing::info!(
                         pool = PIX_POOL,
+                        pool_id = %sub_cfg.pool_id,
                         price_per_byte = %sub_cfg.strategy.price_per_byte,
                         max_ssa_allocation = %sub_cfg.strategy.max_ssa_allocation,
                         max_deposit_tracking_time = ?sub_cfg.pool.max_deposit_tracking_time,
@@ -743,7 +757,7 @@ impl Edgli {
                             .build_non_anonymous::<_, SpecDepositAddress>(
                             Arc::clone(&node),
                             self.chain_key.clone(),
-                            sub_cfg.pool.to_upstream(),
+                            sub_cfg.pool.to_upstream(sub_cfg.pool_id),
                         )?;
                     // Built here rather than by `build_curvy` so the float handle can share the pool with the strategy.
                     #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
@@ -763,9 +777,11 @@ impl Edgli {
                         let pool = Arc::new(
                             CurvyDepositPool::with_http_client(
                                 Arc::clone(&node),
-                                sub_cfg
-                                    .pool
-                                    .to_upstream(&self.blokli, sub_cfg.state_dir.as_deref()),
+                                sub_cfg.pool.to_upstream(
+                                    sub_cfg.pool_id,
+                                    &self.blokli,
+                                    sub_cfg.state_dir.as_deref(),
+                                ),
                                 &password,
                                 relayer_http,
                             )?
@@ -773,16 +789,21 @@ impl Edgli {
                         );
                         let (held_pool, hold) = crate::pix_hold::hold_deposits(pool);
                         let held_pool = Arc::new(held_pool);
-                        pix_float = Some(PixFloatHandle(Arc::clone(&held_pool)));
-                        pix_deposits = Some(hold);
-                        pix_funding = sub_cfg.pool.funding.clone().map(|policy| {
+                        pix_pools.insert(
+                            sub_cfg.pool_id,
+                            PixPoolHandle {
+                                float: PixFloatHandle(Arc::clone(&held_pool)),
+                                deposits: hold,
+                                deposit_cancel,
+                            },
+                        );
+                        pix_funding.extend(sub_cfg.pool.funding.clone().map(|policy| {
                             (
                                 policy,
                                 sub_cfg.pool.reclaim_channels,
                                 sub_cfg.pool.activation_fee_multiplier,
                             )
-                        });
-                        pix_deposit_cancel = Some(deposit_cancel);
+                        }));
                         strategy.build_curvy_with_pool::<_, _, SpecDepositAddress>(
                             held_pool,
                             Arc::clone(&node),
@@ -838,13 +859,23 @@ impl Edgli {
 
         let mut multi_strategy = MultiStrategy::new(strategies);
 
+        // Every funded pool draws its refills from the one Safe, so the policy keeps the next
+        // refill of each. It reclaims if any pool allows it, and applies the largest multiplier.
         #[cfg(feature = "pix-curvy")]
-        let safe_policy = pix_funding.map(|(policy, reclaim, multiplier)| {
+        let safe_policy = (!pix_funding.is_empty()).then(|| {
+            let top_up = pix_funding
+                .iter()
+                .fold(HoprBalance::zero(), |sum, (policy, ..)| sum + policy.top_up);
+            let reclaim = pix_funding.iter().any(|(_, reclaim, _)| *reclaim);
+            let multiplier = pix_funding
+                .iter()
+                .map(|(.., multiplier)| *multiplier)
+                .fold(0.0, f64::max);
             let node = Arc::clone(&node);
             let kept = crate::safe_policy::KeptFromData {
                 funding: channel_funding,
                 min_open_channels,
-                top_up: policy.top_up,
+                top_up,
                 multiplier,
             };
             crate::safe_policy::run_safe_policy(
@@ -860,7 +891,7 @@ impl Edgli {
                         .await
                     }
                 },
-                policy.top_up,
+                top_up,
                 reclaim,
                 warm_after,
                 safe_reserve.clone(),
@@ -891,11 +922,7 @@ impl Edgli {
             abort_handle,
             strategy_state,
             #[cfg(feature = "pix-curvy")]
-            pix_float,
-            #[cfg(feature = "pix-curvy")]
-            pix_deposits,
-            #[cfg(feature = "pix-curvy")]
-            pix_deposit_cancel,
+            pix_pools,
             safe_reserve,
             channel_freeze,
         })
@@ -947,20 +974,26 @@ impl PixFloatHandle {
     }
 }
 
+/// The handles of one Curvy deposit pool the reactor runs a PIX strategy on.
+#[cfg(feature = "pix-curvy")]
+#[derive(Clone)]
+pub struct PixPoolHandle {
+    /// The pool's shielded float.
+    pub float: PixFloatHandle,
+    /// Starts released; `hold` holds the pool's relayer calls until `release`.
+    pub deposits: crate::PixDepositHold,
+    /// Cancels a closed session's deposits in this pool.
+    pub deposit_cancel: crate::PixDepositCancel,
+}
+
 /// Returned by [`Edgli::run_reactor_from_cfg`].
 pub struct ReactorHandle {
     pub abort_handle: AbortHandle,
     pub strategy_state: StrategyStateHandle,
-    /// `Some` when a PIX strategy runs on the Curvy pool.
+    /// One entry per PIX strategy on the Curvy pool, by the pool's registry id; empty without PIX.
     #[cfg(feature = "pix-curvy")]
-    pub pix_float: Option<PixFloatHandle>,
-    /// `Some` when a PIX strategy runs on the Curvy pool; starts released, `hold` holds its relayer calls until `release`.
-    #[cfg(feature = "pix-curvy")]
-    pub pix_deposits: Option<crate::PixDepositHold>,
-    /// `Some` when a PIX strategy runs on the Curvy pool; cancels a closed session's deposits.
-    #[cfg(feature = "pix-curvy")]
-    pub pix_deposit_cancel: Option<crate::PixDepositCancel>,
-    /// What the PIX pool's next refill keeps of the Safe; the channel-lifecycle strategy sees and spends only the rest.
+    pub pix_pools: std::collections::BTreeMap<crate::strategy::PixPoolId, PixPoolHandle>,
+    /// What the next refill of every PIX pool keeps of the Safe; the channel-lifecycle strategy sees and spends only the rest.
     pub safe_reserve: crate::safe_policy::SafeReserve,
     /// Set by the embedder to stop every channel open, top-up and new close.
     pub channel_freeze: crate::safe_policy::ChannelFreeze,
