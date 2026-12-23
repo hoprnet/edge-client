@@ -123,7 +123,7 @@ hopr-lib = { git = "https://github.com/hoprnet/hoprnet", branch = "master", feat
 # Version requirements are kept compatible with the pinned hoprnet rev's own workspace Cargo.toml -- a skew here puts two `hopr-api` majors on either side of the strategy boundary, which are two unrelated traits.
 hopr-chain-connector = { version = "0.39.0", features = ["runtime-tokio"] }
 hopr-ct-full-network = { version = "0.17.0" }
-hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "0fde0f3ee94133bb820c65696cdd0fee68913a2c", features = [
+hopr-strategy = { version = "15.0.0", features = [
   "strategy-auto-approval",
   "strategy-channel-lifecycle",
 ] }
@@ -159,7 +159,7 @@ hopr-chain-connector = { version = "0.39.0", features = [
 tokio = { version = "1.53.2", features = ["full", "test-util"] }
 tempfile = "3.27.0"
 # `testing` exposes the node adapters the reclaim test runs the unchanged lifecycle strategy on.
-hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "0fde0f3ee94133bb820c65696cdd0fee68913a2c", features = [
+hopr-strategy = { version = "15.0.0", features = [
   "strategy-auto-approval",
   "strategy-channel-lifecycle",
   "testing",

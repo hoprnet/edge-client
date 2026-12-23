@@ -4934,7 +4934,8 @@ dependencies = [
 [[package]]
 name = "hopr-strategy"
 version = "15.0.0"
-source = "git+https://github.com/hoprnet/hopr-strategy?rev=0fde0f3ee94133bb820c65696cdd0fee68913a2c#0fde0f3ee94133bb820c65696cdd0fee68913a2c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ffabbe237d46a7bcb1ed481521b388096d4da59a577c77122d5271d7b8bfc99"
 dependencies = [
  "anyhow",
  "async-trait",
