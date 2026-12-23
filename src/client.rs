@@ -133,15 +133,11 @@ fn probeable_addresses(addrs: Vec<Multiaddr>, probe_local_addresses: bool) -> Ve
 /// `Edgli` is kept alive for the entire duration of `f` so that background tasks
 /// remain active until `f` completes or the returned [`AbortHandle`] is used to cancel it.
 /// See [`Edgli::new`] for the arguments.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_hopr_edge_node_with<F, T>(
     cfg: HoprLibConfig,
     hopr_keys: HoprKeys,
     blokli_endpoint: BlokliEndpoint,
-    blokli_connector_config: Option<BlockchainConnectorConfig>,
-    probe_local_addresses: bool,
-    ticket_store_path: Option<PathBuf>,
-    network_egress: Option<NetworkEgress>,
+    options: EdgliOptions,
     f: F,
     visitor: impl Fn(EdgliInitState) + Send + 'static,
 ) -> Result<AbortHandle>
@@ -149,17 +145,7 @@ where
     F: Fn(Arc<HoprEdgeClient>) -> T + Send + 'static,
     T: std::future::Future<Output = ()> + Send + 'static,
 {
-    let edgli = Edgli::new(
-        cfg,
-        hopr_keys,
-        blokli_endpoint,
-        blokli_connector_config,
-        probe_local_addresses,
-        ticket_store_path,
-        network_egress,
-        visitor,
-    )
-    .await?;
+    let edgli = Edgli::new(cfg, hopr_keys, blokli_endpoint, options, visitor).await?;
     let hopr = edgli.as_hopr();
     // Keep `edgli` alive inside the spawned task so the node and all its
     // background processes remain active until `f` completes (or the abort fires).
@@ -267,6 +253,23 @@ impl std::ops::Deref for Edgli {
     }
 }
 
+/// The optional inputs of [`Edgli::new`].
+#[derive(Clone, Debug, Default)]
+pub struct EdgliOptions {
+    /// Connector config overrides; `None` applies the connector defaults.
+    pub blokli_connector_config: Option<BlockchainConnectorConfig>,
+    /// When `true`, probe non-public (private, loopback, link-local) peer addresses from
+    /// announcements; when `false` they are filtered out before dialing.
+    pub probe_local_addresses: bool,
+    /// File that keeps the outgoing ticket indices across restarts, created if missing; must not
+    /// be shared with another node. With `None`, a temporary file is used and a restarted node
+    /// issues already used indices again, which its peers reject as replays.
+    pub ticket_store_path: Option<PathBuf>,
+    /// Interface for p2p, Blokli and PIX pool sockets (replacing the endpoint's) and nameservers
+    /// for `/dns*` peer addresses; `None` keeps routing table and system DNS.
+    pub network_egress: Option<NetworkEgress>,
+}
+
 impl Edgli {
     /// Constructs and starts an edge HOPR node.
     ///
@@ -279,28 +282,21 @@ impl Edgli {
     /// * `hopr_keys` – chain and packet keypairs
     /// * `blokli_endpoint` – Blokli service URL and optional DNS override, built with
     ///   [`BlokliEndpoint::new`]; there is no default URL
-    /// * `blokli_connector_config` – optional connector config overrides
-    /// * `probe_local_addresses` – when `true`, probe non-public (private,
-    ///   loopback, link-local) peer addresses from announcements; when `false`
-    ///   (default) they are filtered out before dialing
-    /// * `ticket_store_path` – file that keeps the outgoing ticket indices across
-    ///   restarts, created if missing; must not be shared with another node. With `None`,
-    ///   a temporary file is used and a restarted node issues already used indices again,
-    ///   which its peers reject as replays
-    /// * `network_egress` – interface for p2p, Blokli and PIX pool sockets (replacing the endpoint's)
-    ///   and nameservers for `/dns*` peer addresses; `None` keeps routing table and system DNS
+    /// * `options` – optional inputs, see [`EdgliOptions`]; `EdgliOptions::default()` sets none
     /// * `visitor` – called at each [`EdgliInitState`] transition for progress reporting
-    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         cfg: HoprLibConfig,
         hopr_keys: HoprKeys,
         blokli_endpoint: BlokliEndpoint,
-        blokli_connector_config: Option<BlockchainConnectorConfig>,
-        probe_local_addresses: bool,
-        ticket_store_path: Option<PathBuf>,
-        network_egress: Option<NetworkEgress>,
+        options: EdgliOptions,
         visitor: impl Fn(EdgliInitState) + Send + 'static,
     ) -> Result<Self> {
+        let EdgliOptions {
+            blokli_connector_config,
+            probe_local_addresses,
+            ticket_store_path,
+            network_egress,
+        } = options;
         let mut cfg = cfg;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let blokli_endpoint = match &network_egress {

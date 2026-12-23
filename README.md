@@ -37,17 +37,19 @@ Embed the client by constructing an `Edgli` instance. Initialization is reported
 through a visitor callback that receives `EdgliInitState` transitions.
 
 ```rust
-use edgli::{BlokliEndpoint, Edgli, EdgliInitState, hopr_lib::{HoprKeys, config::HoprLibConfig}};
+use edgli::{BlokliEndpoint, Edgli, EdgliInitState, EdgliOptions, hopr_lib::{HoprKeys, config::HoprLibConfig}};
 
 async fn run(cfg: HoprLibConfig, keys: HoprKeys) -> anyhow::Result<()> {
     let edgli = Edgli::new(
         cfg,
         keys,
         BlokliEndpoint::new("https://blokli.example.com".parse()?), // system DNS
-        None,  // BlockchainConnectorConfig (optional)
-        false, // probe_local_addresses: filter non-public peer addresses
-        Some("tickets.redb".into()), // ticket store: keeps outgoing ticket indices across restarts
-        None,  // NetworkEgress: routing table and system DNS decide
+        EdgliOptions {
+            // keeps outgoing ticket indices across restarts
+            ticket_store_path: Some("tickets.redb".into()),
+            // connector defaults, non-public peer addresses filtered, routing table and system DNS
+            ..Default::default()
+        },
         |state: EdgliInitState| tracing::info!(?state, "init"),
     )
     .await?;
@@ -434,7 +436,7 @@ HOPR mixnet            Blokli (read-only
  session client)       local RPC node)
 ```
 
-Key inputs handed to `Edgli::new`:
+Key inputs handed to `Edgli::new` (the optional ones in `EdgliOptions`):
 
 - `HoprLibConfig` — host / transport / safe-module configuration.
 - `HoprKeys` — packet key + chain key pair.
@@ -469,8 +471,8 @@ Key inputs handed to `Edgli::new`:
 - **Local peers not probed.** By default non-public (private, loopback,
   link-local) peer addresses from announcements are filtered before dialing.
   Pass `--probe-local-addresses` (or `HOPR_EDGE_PROBE_LOCAL_ADDRESSES=true`, or
-  the `probe_local_addresses` argument to `Edgli::new`) to probe them (e.g. a
-  same-host test cluster).
+  `EdgliOptions::probe_local_addresses`) to probe them (e.g. a same-host test
+  cluster).
 - **Profiling.** Build with `cargo build --profile tracer --features prof` and
   attach `tokio-console` (the `tracer` profile keeps TRACE-level task spans
   compiled in — see `[profile.tracer]`). (`.cargo/config.toml` already supplies

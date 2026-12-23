@@ -233,18 +233,14 @@ async fn main() -> anyhow::Result<()> {
         blokli_endpoint = blokli_endpoint.with_dns_override(dns_override);
     }
 
-    let edgli = edgli::Edgli::new(
-        cfg,
-        hopr_keys,
-        blokli_endpoint,
-        None,
-        args.probe_local_addresses,
-        args.ticket_store_file_path,
-        None,
-        |s| {
-            info!(?s, "Initialization stage");
-        },
-    )
+    let options = edgli::EdgliOptions {
+        probe_local_addresses: args.probe_local_addresses,
+        ticket_store_path: args.ticket_store_file_path,
+        ..Default::default()
+    };
+    let edgli = edgli::Edgli::new(cfg, hopr_keys, blokli_endpoint, options, |s| {
+        info!(?s, "Initialization stage");
+    })
     .await?;
 
     let mut signals =
