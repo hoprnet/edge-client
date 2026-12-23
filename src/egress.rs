@@ -25,8 +25,7 @@ const DNS_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Where the node's internet-facing sockets leave the host; unset, the routing table and system resolver decide.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkEgress {
-    /// Interface every internet-facing socket is bound to, e.g. `en0`. Loopback sockets stay unbound.
-    /// macOS only: a Linux embedder routes the node by fwmark, as an unprivileged process cannot bind to a device.
+    /// Interface every internet-facing socket is bound to, e.g. `en0`, loopback excepted; Linux embedders route by fwmark.
     #[cfg(target_os = "macos")]
     pub interface: String,
     /// Nameservers for `/dns`, `/dns4` and `/dns6` peer addresses; at least one.
