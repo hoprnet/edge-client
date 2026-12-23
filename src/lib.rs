@@ -20,7 +20,8 @@ pub mod ticket_params;
 #[cfg(feature = "blokli")]
 pub mod endpoint;
 
-#[cfg(feature = "runtime-tokio")]
+// Only `Edgli::new` binds sockets, so egress lives where `client` does.
+#[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
 mod egress;
 
 #[cfg(feature = "pix-curvy")]
@@ -46,7 +47,7 @@ pub use hopr_lib;
 pub use blokli::*;
 #[cfg(feature = "blokli")]
 pub use discovery::*;
-#[cfg(feature = "runtime-tokio")]
+#[cfg(all(feature = "runtime-tokio", feature = "blokli"))]
 pub use egress::NetworkEgress;
 #[cfg(feature = "blokli")]
 pub use endpoint::*;
