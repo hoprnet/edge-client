@@ -92,6 +92,9 @@ pub struct BlokliEndpoint {
     /// Timeout for a single request to this endpoint, covering DNS, TCP, TLS, request and
     /// response. Raise it for endpoints reached over a high-latency link.
     pub request_timeout: std::time::Duration,
+    /// Interface the client's sockets are bound to, e.g. `en0`; `None` follows the routing table.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub interface: Option<String>,
 }
 
 impl BlokliEndpoint {
@@ -101,6 +104,8 @@ impl BlokliEndpoint {
             url,
             dns_override: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            interface: None,
         }
     }
 
@@ -116,6 +121,13 @@ impl BlokliEndpoint {
         self
     }
 
+    /// Binds the client's sockets to `interface`, replacing any previously configured one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn with_interface(mut self, interface: impl Into<String>) -> Self {
+        self.interface = Some(interface.into());
+        self
+    }
+
     /// Converts the endpoint into the chain connector's client configuration.
     ///
     /// The connector represents the override as a tuple, so this is where
@@ -125,6 +137,8 @@ impl BlokliEndpoint {
             url: self.url.clone(),
             dns_override: self.dns_override.map(|o| (o.ip, o.port)),
             request_timeout: self.request_timeout,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            interface: self.interface.clone(),
         }
     }
 
@@ -172,6 +186,15 @@ mod tests {
     fn to_client_config_without_override_uses_system_dns() {
         let config = test_endpoint().to_client_config();
         assert_eq!(config.dns_override, None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn endpoints_follow_the_routing_table_unless_bound() {
+        assert_eq!(test_endpoint().to_client_config().interface, None);
+
+        let bound = test_endpoint().with_interface("en0");
+        assert_eq!(bound.to_client_config().interface.as_deref(), Some("en0"));
     }
 
     #[test]

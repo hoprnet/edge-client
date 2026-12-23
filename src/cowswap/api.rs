@@ -8,12 +8,11 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use url::Url;
 
 use alloy::primitives::{Address, U256, hex};
 
 use super::order::Order;
-use super::{BUY_NATIVE, Error, XHOPR_TOKEN};
+use super::{BUY_NATIVE, Error, RefuelConfig, XHOPR_TOKEN};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCOUNT_ORDERS_LIMIT: u32 = 10;
@@ -103,17 +102,21 @@ pub(crate) fn recent_fill<'a>(
 }
 
 impl Client {
-    pub(crate) fn new(base: Url, timeout: Duration) -> Result<Self, Error> {
+    pub(crate) fn new(cfg: &RefuelConfig) -> Result<Self, Error> {
         // An env proxy would take the call off the route the embedder opened for it; connects must fail fast while that route is shut.
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(timeout)
-            .build()
-            .map_err(Error::CowUnreachable)?;
+            .timeout(cfg.request_timeout);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let builder = match &cfg.interface {
+            Some(interface) => builder.interface(interface),
+            None => builder,
+        };
+        let http = builder.build().map_err(Error::CowUnreachable)?;
         Ok(Self {
             http,
-            base: base.as_str().trim_end_matches('/').to_string(),
+            base: cfg.api_url.as_str().trim_end_matches('/').to_string(),
         })
     }
 
@@ -332,7 +335,12 @@ mod tests {
     async fn client(
         handler: impl Fn(&stub::Request) -> (u16, String) + Send + Sync + 'static,
     ) -> Client {
-        Client::new(stub::serve(handler).await, Duration::from_secs(5)).unwrap()
+        Client::new(&RefuelConfig {
+            api_url: stub::serve(handler).await,
+            request_timeout: Duration::from_secs(5),
+            ..RefuelConfig::new("test")
+        })
+        .unwrap()
     }
 
     #[tokio::test]
@@ -441,7 +449,12 @@ mod tests {
 
         let base =
             std::env::var("HOPR_EDGE_COW_API_URL").unwrap_or_else(|_| DEFAULT_API_URL.to_string());
-        let client = Client::new(base.parse().unwrap(), Duration::from_secs(20)).unwrap();
+        let client = Client::new(&RefuelConfig {
+            api_url: base.parse().unwrap(),
+            request_timeout: Duration::from_secs(20),
+            ..RefuelConfig::new("test")
+        })
+        .unwrap();
         let safe = address!("0000000000000000000000000000000000000001");
         let target = U256::from(10_000_000_000_000_000u64);
         let validity = Duration::from_secs(1800);

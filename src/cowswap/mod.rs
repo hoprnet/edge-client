@@ -94,6 +94,9 @@ pub struct RefuelConfig {
     pub request_timeout: Duration,
     /// Gap between two looks at a placed order.
     pub poll_interval: Duration,
+    /// Interface the orderbook calls leave through, e.g. `en0`; `None` follows the routing table.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub interface: Option<String>,
 }
 
 impl RefuelConfig {
@@ -113,6 +116,8 @@ impl RefuelConfig {
             order_validity: Duration::from_secs(30 * 60),
             request_timeout: Duration::from_secs(20),
             poll_interval: Duration::from_secs(30),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            interface: None,
         }
     }
 }
@@ -300,7 +305,7 @@ pub async fn refuel(
     let signer = PrivateKeySigner::from_slice(chain_key.secret().as_ref())
         .map_err(|e| Error::Signing(e.into()))?;
     let blokli = blokli_endpoint.build_client();
-    let api = api::Client::new(cfg.api_url.clone(), cfg.request_timeout)?;
+    let api = api::Client::new(cfg)?;
     let (safe, eoa) = (evm(safe), evm(chain_key.public().to_address()));
 
     let mut snapshot = chain::snapshot(&blokli, safe, eoa).await?;
@@ -698,7 +703,12 @@ mod tests {
             stub::serve(|_| (200, r#"{"uid":"0x","status":"open","validTo":1}"#.into())).await;
         let unreachable = stub::serve(|_| (404, String::new())).await;
         for url in [open, unreachable] {
-            let api = api::Client::new(url, Duration::from_secs(5)).unwrap();
+            let api = api::Client::new(&RefuelConfig {
+                api_url: url,
+                request_timeout: Duration::from_secs(5),
+                ..RefuelConfig::new("test")
+            })
+            .unwrap();
             assert!(matches!(
                 await_fill(&api, "0xab", 0, Duration::ZERO).await,
                 Err(Error::Expired(uid)) if uid == "0xab"

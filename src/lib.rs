@@ -20,6 +20,9 @@ pub mod ticket_params;
 #[cfg(feature = "blokli")]
 pub mod endpoint;
 
+#[cfg(feature = "runtime-tokio")]
+mod egress;
+
 #[cfg(feature = "pix-curvy")]
 pub mod pix_hold;
 
@@ -43,6 +46,8 @@ pub use hopr_lib;
 pub use blokli::*;
 #[cfg(feature = "blokli")]
 pub use discovery::*;
+#[cfg(feature = "runtime-tokio")]
+pub use egress::NetworkEgress;
 #[cfg(feature = "blokli")]
 pub use endpoint::*;
 #[cfg(feature = "blokli")]

@@ -47,6 +47,7 @@ async fn run(cfg: HoprLibConfig, keys: HoprKeys) -> anyhow::Result<()> {
         None,  // BlockchainConnectorConfig (optional)
         false, // probe_local_addresses: filter non-public peer addresses
         Some("tickets.redb".into()), // ticket store: keeps outgoing ticket indices across restarts
+        None,  // NetworkEgress: routing table and system DNS decide
         |state: EdgliInitState| tracing::info!(?state, "init"),
     )
     .await?;
@@ -66,6 +67,23 @@ use edgli::{BlokliDnsOverride, BlokliEndpoint};
 
 let endpoint = BlokliEndpoint::new("https://blokli.example.com".parse()?)
     .with_dns_override("10.1.2.1:3002".parse::<BlokliDnsOverride>()?);
+```
+
+An embedder that routes the host's traffic elsewhere, e.g. into a VPN tunnel,
+can pin the node's internet-facing sockets (p2p, Blokli, PIX pool) to one
+interface with `NetworkEgress`. Peer `/dns`, `/dns4` and `/dns6` addresses then
+resolve through its nameservers, never through the system resolver;
+`Edgli::set_egress_nameservers` swaps them after a link change. Calls that take
+a `BlokliEndpoint` or `RefuelConfig` without a node bind through their own
+`interface` field:
+
+```rust
+use edgli::NetworkEgress;
+
+let egress = NetworkEgress {
+    interface: "en0".into(), // Linux and macOS only
+    nameservers: vec!["192.0.2.53".parse()?],
+};
 ```
 
 IPv6 addresses with a port use bracketed socket syntax, for example
@@ -425,6 +443,8 @@ Key inputs handed to `Edgli::new`:
   provided (`--blokli-url` / `HOPR_EDGE_BLOKLI_URL` on the CLI).
 - `BlockchainConnectorConfig` — connector tuning (optional; defaults applied
   when omitted).
+- `NetworkEgress` — optional interface and nameservers for the node's
+  internet-facing sockets and peer DNS names.
 - Ticket store path — a file that keeps the outgoing ticket indices across
   restarts (`--ticket-store-file-path` / `HOPR_EDGE_TICKET_STORE_FILE_PATH` on
   the CLI). Without it a temporary file is used, and a restarted node issues
