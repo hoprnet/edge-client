@@ -1239,7 +1239,11 @@ pub fn default_strategy_cfg(sizing: &IncentiveConfiguration) -> Result<MultiStra
     Ok(MultiStrategyConfig {
         strategies: vec![
             EdgeStrategyKind::ChannelLifecycle(Box::new(cfg)),
-            EdgeStrategyKind::AutoApproval(AutoApprovalStrategyConfig::default()),
+            // Sized for the channels the lifecycle strategy keeps open.
+            EdgeStrategyKind::AutoApproval(AutoApprovalStrategyConfig {
+                target_open_channels: Some(sizing.target_open_channels),
+                ..Default::default()
+            }),
         ],
     })
 }
@@ -1596,12 +1600,16 @@ mod tests {
             cfg.strategies[0],
             EdgeStrategyKind::ChannelLifecycle(_)
         ));
+        let sizing = IncentiveConfiguration::default();
         assert!(
             cfg.strategies.iter().any(|s| matches!(
                 s,
-                EdgeStrategyKind::AutoApproval(c) if *c == AutoApprovalStrategyConfig::default()
+                EdgeStrategyKind::AutoApproval(c) if *c == AutoApprovalStrategyConfig {
+                    target_open_channels: Some(sizing.target_open_channels),
+                    ..Default::default()
+                }
             )),
-            "the default strategies must include AutoApproval"
+            "the default strategies must include AutoApproval sized for the lifecycle channels"
         );
     }
 
