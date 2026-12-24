@@ -20,6 +20,7 @@ fn readme_pix_snippet_compiles_and_runs() -> anyhow::Result<()> {
     strategies
         .strategies
         .push(EdgeStrategyKind::Pix(Box::new(PixEntryConfig {
+            pool_id: Default::default(),
             strategy: PixEntryStrategy {
                 price_per_byte: "0.0001 wxHOPR".parse()?,
                 max_ssa_allocation: "10 wxHOPR".parse()?,
