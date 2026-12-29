@@ -162,6 +162,8 @@ pub(crate) struct KeptFromData {
     pub min_open_channels: usize,
     pub top_up: HoprBalance,
     pub multiplier: f64,
+    /// Not kept: the pool balance below which a refill is due.
+    pub refill_floor: HoprBalance,
 }
 
 /// What `safe`, `chain`'s node and its outgoing channels hold, and the share `kept` buys no data with.
@@ -201,6 +203,7 @@ where
             kept.top_up,
             kept.multiplier,
         ),
+        refill_floor: kept.refill_floor,
         ..Default::default()
     };
     for channel in channels {
@@ -1201,10 +1204,12 @@ mod tests {
             min_open_channels: 5,
             top_up: HoprBalance::new_base(35),
             multiplier: 1.0,
+            refill_floor: HoprBalance::new_base(6),
         };
         let view = read_safe_view(&connector, SAFE.into(), &kept).await?;
         let node: HoprBalance = connector.balance(me).await?;
         assert_eq!(view.node, node);
+        assert_eq!(view.refill_floor, kept.refill_floor);
         assert_eq!(
             view.kept_from_data,
             crate::strategy::funds_kept_from_data(

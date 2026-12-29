@@ -762,9 +762,15 @@ impl Edgli {
                     // Built here rather than by `build_curvy` so the float handle can share the pool with the strategy.
                     #[cfg(all(feature = "pix-curvy", not(feature = "pix-test")))]
                     let built = {
+                        let deposit = sub_cfg.strategy.price_per_byte
+                            * super::strategy::quota_per_ssa(&self.pix_ssa_quota()?);
+                        let funding =
+                            sub_cfg.pool.funding.clone().map(|policy| {
+                                super::strategy::refill_before_short(policy, deposit)
+                            });
                         // Upstream keeps the funding policy on the strategy, but only this pool accepts one.
                         let upstream = hopr_strategy::pix::strategy::PixStrategyConfig {
-                            funding: sub_cfg.pool.funding.clone(),
+                            funding: funding.clone(),
                             ..sub_cfg.strategy.to_upstream(&sub_cfg.state_password)
                         };
                         let password = upstream.pix_recovery_password(
@@ -797,7 +803,7 @@ impl Edgli {
                                 deposit_cancel,
                             },
                         );
-                        pix_funding.extend(sub_cfg.pool.funding.clone().map(|policy| {
+                        pix_funding.extend(funding.map(|policy| {
                             (
                                 policy,
                                 sub_cfg.pool.reclaim_channels,
@@ -866,6 +872,11 @@ impl Edgli {
             let top_up = pix_funding
                 .iter()
                 .fold(HoprBalance::zero(), |sum, (policy, ..)| sum + policy.top_up);
+            let refill_floor = pix_funding
+                .iter()
+                .fold(HoprBalance::zero(), |sum, (policy, ..)| {
+                    sum + policy.min_available
+                });
             let reclaim = pix_funding.iter().any(|(_, reclaim, _)| *reclaim);
             let multiplier = pix_funding
                 .iter()
@@ -877,6 +888,7 @@ impl Edgli {
                 min_open_channels,
                 top_up,
                 multiplier,
+                refill_floor,
             };
             crate::safe_policy::run_safe_policy(
                 move || {
