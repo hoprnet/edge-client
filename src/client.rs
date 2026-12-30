@@ -708,9 +708,14 @@ impl Edgli {
         )> = None;
         #[cfg(feature = "pix-curvy")]
         let mut pix_pools = std::collections::BTreeMap::new();
-        // One entry per pool with a funding policy: the policy, whether it may reclaim, its multiplier.
+        // One entry per pool with a funding policy: the policy, its float, whether it may reclaim, its multiplier.
         #[cfg(feature = "pix-curvy")]
-        let mut pix_funding: Vec<(super::strategy::PixFundingPolicy, bool, f64)> = Vec::new();
+        let mut pix_funding: Vec<(
+            super::strategy::PixFundingPolicy,
+            PixFloatHandle,
+            bool,
+            f64,
+        )> = Vec::new();
         // Zero unless a funded PIX pool claims part of the Safe from the channels.
         let safe_reserve = crate::safe_policy::SafeReserve::default();
         let channel_freeze = crate::safe_policy::ChannelFreeze::default();
@@ -806,6 +811,7 @@ impl Edgli {
                         pix_funding.extend(funding.map(|policy| {
                             (
                                 policy,
+                                PixFloatHandle(Arc::clone(&held_pool)),
                                 sub_cfg.pool.reclaim_channels,
                                 sub_cfg.pool.activation_fee_multiplier,
                             )
@@ -877,11 +883,15 @@ impl Edgli {
                 .fold(HoprBalance::zero(), |sum, (policy, ..)| {
                     sum + policy.min_available
                 });
-            let reclaim = pix_funding.iter().any(|(_, reclaim, _)| *reclaim);
+            let reclaim = pix_funding.iter().any(|(_, _, reclaim, _)| *reclaim);
             let multiplier = pix_funding
                 .iter()
                 .map(|(.., multiplier)| *multiplier)
                 .fold(0.0, f64::max);
+            let floats: Arc<[_]> = pix_funding
+                .iter()
+                .map(|(policy, float, ..)| (float.clone(), policy.top_up))
+                .collect();
             let node = Arc::clone(&node);
             let kept = crate::safe_policy::KeptFromData {
                 funding: channel_funding,
@@ -901,6 +911,17 @@ impl Edgli {
                             &kept,
                         )
                         .await
+                    }
+                },
+                move || {
+                    let floats = Arc::clone(&floats);
+                    async move {
+                        for (float, top_up) in floats.iter() {
+                            if float.available_balance().await? < *top_up {
+                                return Ok::<_, EdgliError>(true);
+                            }
+                        }
+                        Ok(false)
                     }
                 },
                 top_up,

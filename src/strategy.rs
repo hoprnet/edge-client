@@ -432,7 +432,8 @@ pub struct PixEntryPool {
     /// Local address the relayer host resolves to (e.g. a HOPR session listener); requires [`PixCurvySubmission::Relayer`] with a domain and no explicit port.
     pub relayer_via: Option<std::net::SocketAddr>,
 
-    /// Whether channels are closed when the Safe cannot pay a refill the pool needs. Default: on.
+    /// Whether channels are closed once the pool holds less than a top-up and the Safe cannot pay
+    /// the refill it will need. Default: on.
     pub reclaim_channels: bool,
 
     /// Scales the Activation Fee, the funds [`funds_kept_from_data`]. Default: 1.

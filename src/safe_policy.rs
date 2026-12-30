@@ -90,12 +90,14 @@ impl From<Refused> for hopr_chain_connector::errors::ConnectorError {
 const MODE_REFRESH: Duration = Duration::from_secs(15);
 
 /// Keeps `reserve` at [`reserve_for`](crate::reclaim::reserve_for) and `mode` at
-/// [`next_mode`](crate::reclaim::next_mode) for what `safe_view` reports; closes nothing new until
-/// `warm_after`, nothing at all without `reclaim`, and changes nothing while `freeze` is set.
-/// Never completes.
+/// [`next_mode`](crate::reclaim::next_mode) for what `safe_view` reports; closes nothing new
+/// before `warm_after` or without `pool_below_top_up`, nothing at all without `reclaim`, and
+/// changes nothing while `freeze` is set. Never completes.
 #[cfg(feature = "pix-curvy")]
-pub(crate) fn run_safe_policy<V, VFut, VErr>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_safe_policy<V, VFut, VErr, P, PFut, PErr>(
     safe_view: V,
+    pool_below_top_up: P,
     top_up: HoprBalance,
     reclaim: bool,
     warm_after: Duration,
@@ -107,6 +109,9 @@ where
     V: Fn() -> VFut,
     VFut: Future<Output = Result<crate::reclaim::SafeView, VErr>>,
     VErr: std::fmt::Display,
+    P: Fn() -> PFut,
+    PFut: Future<Output = Result<bool, PErr>>,
+    PErr: std::fmt::Display,
 {
     use crate::reclaim::{next_mode, reclaim_floor, reserve_for};
 
@@ -128,8 +133,17 @@ where
                     continue;
                 }
             };
+            let pool_below_top_up = match pool_below_top_up().await {
+                Ok(below) => below,
+                Err(error) => {
+                    tracing::debug!(%error, "PIX pool balance unreadable; channel mode unchanged");
+                    continue;
+                }
+            };
             let warm = started.elapsed() >= warm_after;
-            let floor = reclaim.then(|| reclaim_floor(&view, warm)).flatten();
+            let floor = reclaim
+                .then(|| reclaim_floor(&view, pool_below_top_up, warm))
+                .flatten();
             let current = *mode.borrow();
             let next = next_mode(current, top_up, &view, floor);
             let reserved = reserve_for(&view, top_up);
@@ -146,7 +160,7 @@ where
             }
             tracing::info!(
                 %outside_pool, safe = %view.safe, closing = %view.closing, open = view.open.len(),
-                %top_up, ?current, ?next,
+                %top_up, pool_below_top_up, ?current, ?next,
                 "channel mode changed for the PIX pool refill"
             );
             mode.send_replace(next);
@@ -991,10 +1005,22 @@ mod tests {
         task: tokio::task::JoinHandle<()>,
     }
 
-    /// Runs the policy over `views`, one Safe view per tick it is not frozen on.
+    /// Runs the policy over `views`, one Safe view per tick it is not frozen on, with the pool
+    /// below a top-up throughout.
     #[cfg(feature = "pix-curvy")]
     fn run_policy(
         views: Vec<Result<crate::reclaim::SafeView, &'static str>>,
+        reclaim: bool,
+        warm_after: Duration,
+    ) -> Policy {
+        run_policy_with_pool(views, std::iter::repeat(Ok(true)), reclaim, warm_after)
+    }
+
+    /// Like [`run_policy`], with one `pool_below_top_up` reading per Safe view read.
+    #[cfg(feature = "pix-curvy")]
+    fn run_policy_with_pool(
+        views: Vec<Result<crate::reclaim::SafeView, &'static str>>,
+        pools: impl IntoIterator<Item = Result<bool, &'static str>, IntoIter: Send + 'static>,
         reclaim: bool,
         warm_after: Duration,
     ) -> Policy {
@@ -1002,8 +1028,10 @@ mod tests {
         let freeze = ChannelFreeze::default();
         let (mode, modes) = tokio::sync::watch::channel(crate::reclaim::LifecycleMode::Normal);
         let views = Mutex::new(views.into_iter());
+        let pools = Mutex::new(pools.into_iter());
         let policy = run_safe_policy(
             move || std::future::ready(views.lock().expect("views").next().expect("a read")),
+            move || std::future::ready(pools.lock().expect("pools").next().expect("a read")),
             top_up(),
             reclaim,
             warm_after,
@@ -1092,6 +1120,29 @@ mod tests {
             HoprBalance::zero(),
             "the stake is kept share: it goes back to the channels"
         );
+        policy.task.abort();
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[tokio::test(start_paused = true)]
+    async fn channels_close_only_once_the_pool_holds_less_than_a_top_up() {
+        let policy = run_policy_with_pool(
+            vec![Ok(data_funds_in_the_channels()); 3],
+            [Ok(false), Err("sealed"), Ok(true)],
+            true,
+            Duration::ZERO,
+        );
+        tokio::time::sleep(MODE_REFRESH / 2).await;
+        assert_eq!(policy.reserve.get(), top_up());
+        assert_eq!(*policy.modes.borrow(), LifecycleMode::Normal);
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(
+            *policy.modes.borrow(),
+            LifecycleMode::Normal,
+            "a failed read keeps the mode"
+        );
+        tokio::time::sleep(MODE_REFRESH).await;
+        assert_eq!(*policy.modes.borrow(), LifecycleMode::Reclaim { keep: 6 });
         policy.task.abort();
     }
 

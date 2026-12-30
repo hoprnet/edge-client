@@ -124,11 +124,11 @@ pub(crate) fn channels_to_keep(open: &[HoprBalance], need: HoprBalance) -> usize
 
 /// How few channels a reclaim may leave; `None` starts no reclaim.
 ///
-/// Nothing closes for a refill no data funds are left to need, and nothing new closes on a node
-/// too young to rank its channels.
+/// Nothing closes while every pool holds a whole top-up, nor for a refill no data funds are left
+/// to need, and nothing new closes on a node too young to rank its channels.
 #[cfg(feature = "pix-curvy")]
-pub(crate) fn reclaim_floor(view: &SafeView, warm: bool) -> Option<usize> {
-    if !view.needs_refill() {
+pub(crate) fn reclaim_floor(view: &SafeView, pool_below_top_up: bool, warm: bool) -> Option<usize> {
+    if !pool_below_top_up || !view.needs_refill() {
         None
     } else if !warm {
         Some(usize::MAX)
@@ -335,12 +335,28 @@ mod tests {
     #[test]
     fn the_reclaim_floor_follows_the_data_funds_and_the_nodes_age() {
         let all_in_the_pool = sized(view(4, &[15; 8], 0));
-        assert_eq!(reclaim_floor(&all_in_the_pool, true), None);
-        assert_eq!(reclaim_floor(&all_in_the_pool, false), None);
+        assert_eq!(reclaim_floor(&all_in_the_pool, true, true), None);
+        assert_eq!(reclaim_floor(&all_in_the_pool, true, false), None);
 
         let some_in_channels = sized(view(20, &[19; 8], 0));
-        assert_eq!(reclaim_floor(&some_in_channels, true), Some(1));
-        assert_eq!(reclaim_floor(&some_in_channels, false), Some(usize::MAX));
+        assert_eq!(reclaim_floor(&some_in_channels, true, true), Some(1));
+        assert_eq!(
+            reclaim_floor(&some_in_channels, true, false),
+            Some(usize::MAX)
+        );
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_pool_holding_a_whole_top_up_starts_no_reclaim() {
+        let some_in_channels = sized(view(20, &[19; 8], 0));
+        assert_eq!(reclaim_floor(&some_in_channels, false, true), None);
+        assert_eq!(reclaim_floor(&some_in_channels, false, false), None);
+        assert_eq!(
+            reserve_for(&some_in_channels, wxhopr(35)),
+            wxhopr(35),
+            "the reserve does not wait for the pool"
+        );
     }
 
     #[cfg(feature = "pix-curvy")]
@@ -376,7 +392,7 @@ mod tests {
         let last_data = with_outside(wxhopr(155) - floor + one + one);
         assert!(last_data.data_funds_outside_pool().is_zero());
         assert_eq!(reserve_for(&last_data, wxhopr(35)), wxhopr(35));
-        assert_eq!(reclaim_floor(&last_data, true), Some(1));
+        assert_eq!(reclaim_floor(&last_data, true, true), Some(1));
         assert_eq!(
             next_mode(LifecycleMode::Normal, wxhopr(35), &last_data, Some(1)),
             LifecycleMode::Reclaim { keep: 7 }
@@ -384,7 +400,7 @@ mod tests {
 
         let no_data = with_outside(wxhopr(155) - floor);
         assert_eq!(reserve_for(&no_data, wxhopr(35)), HoprBalance::zero());
-        assert_eq!(reclaim_floor(&no_data, true), None);
+        assert_eq!(reclaim_floor(&no_data, true, true), None);
     }
 
     #[cfg(feature = "pix-curvy")]
@@ -537,7 +553,7 @@ mod tests {
         let outside: HoprBalance = after.safe + after.open.iter().copied().sum::<HoprBalance>();
         assert!(outside >= wxhopr(8 * 15));
         assert_eq!(reserve_for(&after, wxhopr(35)), HoprBalance::zero());
-        assert_eq!(reclaim_floor(&after, true), None);
+        assert_eq!(reclaim_floor(&after, true, true), None);
     }
 
     #[cfg(feature = "pix-curvy")]

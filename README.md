@@ -221,14 +221,16 @@ default, or through the relayer. The pool never funds itself: either
 `PixEntryPool::funding` (`min_available`, `top_up`, `fund_at_startup`) tops the
 float up ahead of a deposit flush whenever it can pay less than `min_available`
 (raised to two Session deposits if lower), or `PixFloatHandle::fund` does it on
-demand. Without either, deposits fail once the float is spent. So the Entry
-needs a Curvy deployment to talk to: the node's own Blokli (the one passed to
-`Edgli::new`) must index Curvy, since the pool uses it rather than a URL of its
-own; a `submission` mode (`PixCurvySubmission::Relayer(url)` for the Curvy
-relayer, or `Operator` with the operator key in the environment; the default is
-`Operator`, because a relayer URL is deliberately not defaulted); and the
-vault's `token` id for wxHOPR, which is 2 on Gnosis rather than the default 3.
-Set `PixEntryConfig::state_dir` so the pool's state (`curvy-pix.redb`) is found
+demand. Without either, deposits fail once the float is spent. With a policy,
+`PixEntryPool::reclaim_channels` closes channels once the float holds less than
+`top_up` and the Safe cannot cover one. The Entry needs a Curvy deployment to
+talk to: the node's own Blokli (the one passed to `Edgli::new`) must index
+Curvy, since the pool uses it rather than a URL of its own; a `submission` mode
+(`PixCurvySubmission::Relayer(url)` for the Curvy relayer, or `Operator` with
+the operator key in the environment; the default is `Operator`, because a
+relayer URL is deliberately not defaulted); and the vault's `token` id for
+wxHOPR, which is 2 on Gnosis rather than the default 3. Set
+`PixEntryConfig::state_dir` so the pool's state (`curvy-pix.redb`) is found
 again on every start; without it the file lands in the working directory. The
 file is sealed under `PixEntryConfig::state_password`: use the same one on every
 start, since the sealed identity owns the float. `ReactorHandle::pix_pools`
