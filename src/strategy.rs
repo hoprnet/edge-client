@@ -401,7 +401,7 @@ pub struct PixEntryPool {
     /// on Gnosis it is 2.
     pub token: Option<u64>,
 
-    /// The pool never funds itself; without a policy only `PixFloatHandle::fund` refills the float. Upstream default: unset.
+    /// The pool never funds itself; without a policy only `PixFloatHandle::fund` refills the float. A `min_available` below two Session deposits is raised to them. Upstream default: unset.
     pub funding: Option<PixFundingPolicy>,
 
     /// Name of the environment variable holding the Curvy operator's private key; only read under
@@ -432,7 +432,8 @@ pub struct PixEntryPool {
     /// Local address the relayer host resolves to (e.g. a HOPR session listener); requires [`PixCurvySubmission::Relayer`] with a domain and no explicit port.
     pub relayer_via: Option<std::net::SocketAddr>,
 
-    /// Whether channels are closed when the Safe cannot pay a refill the pool needs. Default: on.
+    /// Whether channels are closed once the pool holds less than a top-up and the Safe cannot pay
+    /// the refill it will need. Default: on.
     pub reclaim_channels: bool,
 
     /// Scales the Activation Fee, the funds [`funds_kept_from_data`]. Default: 1.
@@ -867,6 +868,36 @@ fn channel_stakes(
     let resolved = resolve_funding(&funding, ticket_price, win_prob);
     // Half a round: the opens carry the expected spend, a full round mostly idles in the Safe.
     Ok(resolved.required_safe_balance(sizing.target_open_channels.div_ceil(2), missing_channels))
+}
+
+/// `policy` with a refill floor of at least two Session `deposit`s.
+///
+/// A relayed payment also carries the relayer's fee note, quoted per payment, so a pool above a
+/// lower floor could neither pay the next Session nor refill. The second deposit is for that note.
+#[cfg(feature = "pix-curvy")]
+pub(crate) fn refill_before_short(
+    policy: PixFundingPolicy,
+    deposit: HoprBalance,
+) -> PixFundingPolicy {
+    let floor = deposit * 2u64;
+    if policy.min_available >= floor {
+        return policy;
+    }
+    if floor >= policy.top_up {
+        tracing::warn!(
+            %deposit, top_up = %policy.top_up,
+            "a PIX pool top-up may not pay a Session deposit and the relayer's fee; raise `top_up`"
+        );
+        return policy;
+    }
+    tracing::info!(
+        configured = %policy.min_available, %floor,
+        "raising the PIX pool's refill floor to two Session deposits"
+    );
+    PixFundingPolicy {
+        min_available: floor,
+        ..policy
+    }
 }
 
 /// The Activation Fee, wxHOPR that buys no data: one PIX pool top-up and the opening stake of
@@ -2546,6 +2577,26 @@ mod tests {
         let mut cfg = hopr_lib::config::HoprLibConfig::default();
         cfg.protocol.pix.ssa_part_size = 300;
         assert!(pix_ssa_quota(&cfg).is_err());
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_pool_refills_before_it_is_short_of_a_deposit_and_the_relayers_fee() {
+        let floor = |min_available: u64, deposit: u64| {
+            let policy = PixFundingPolicy {
+                min_available: HoprBalance::new_base(min_available),
+                top_up: HoprBalance::new_base(35),
+                fund_at_startup: true,
+            };
+            refill_before_short(policy, HoprBalance::new_base(deposit)).min_available
+        };
+        assert_eq!(floor(6, 6), HoprBalance::new_base(12));
+        assert_eq!(floor(15, 6), HoprBalance::new_base(15));
+        assert_eq!(
+            floor(2, 18),
+            HoprBalance::new_base(2),
+            "a floor at or above the top-up is invalid"
+        );
     }
 
     /// The surplus is inside the quota, because a cycle emits it whether or not a share is lost.

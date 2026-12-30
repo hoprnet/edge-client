@@ -77,17 +77,29 @@ pub(crate) struct SafeView {
     ///
     /// A refill is a whole top-up; the one kept here is what the last may take past the data funds.
     pub kept_from_data: HoprBalance,
+    /// The pool balance below which a refill is due.
+    pub refill_floor: HoprBalance,
 }
 
 #[cfg(feature = "pix-curvy")]
 impl SafeView {
-    /// Data funds held outside the PIX pool; `-` saturates.
-    ///
-    /// The pool holds less than all the data funds exactly when this is not zero, so the pool
-    /// itself need not be read.
-    pub(crate) fn data_funds_outside_pool(&self) -> HoprBalance {
+    fn outside_pool(&self) -> HoprBalance {
         let open: HoprBalance = self.open.iter().copied().sum();
-        self.safe + self.node + open + self.closing - self.kept_from_data
+        self.safe + self.node + open + self.closing
+    }
+
+    /// Data funds held outside the PIX pool; `-` saturates.
+    pub(crate) fn data_funds_outside_pool(&self) -> HoprBalance {
+        self.outside_pool() - self.kept_from_data
+    }
+
+    /// Whether data funds can be left while the pool is below its refill floor.
+    ///
+    /// Data funds are what the pool and the rest hold beyond `kept_from_data`, so a pool below its
+    /// floor leaves some only when this holds, and the pool itself need not be read. The last
+    /// refill reaches into `kept_from_data` by up to the floor, to pay the last Session.
+    pub(crate) fn needs_refill(&self) -> bool {
+        self.outside_pool() + self.refill_floor > self.kept_from_data
     }
 }
 
@@ -112,11 +124,11 @@ pub(crate) fn channels_to_keep(open: &[HoprBalance], need: HoprBalance) -> usize
 
 /// How few channels a reclaim may leave; `None` starts no reclaim.
 ///
-/// A pool holding all the data funds needs no refill, and nothing new closes on a node too young
-/// to rank its channels.
+/// Nothing closes while every pool holds a whole top-up, nor for a refill no data funds are left
+/// to need, and nothing new closes on a node too young to rank its channels.
 #[cfg(feature = "pix-curvy")]
-pub(crate) fn reclaim_floor(view: &SafeView, warm: bool) -> Option<usize> {
-    if view.data_funds_outside_pool().is_zero() {
+pub(crate) fn reclaim_floor(view: &SafeView, pool_below_top_up: bool, warm: bool) -> Option<usize> {
+    if !pool_below_top_up || !view.needs_refill() {
         None
     } else if !warm {
         Some(usize::MAX)
@@ -125,13 +137,13 @@ pub(crate) fn reclaim_floor(view: &SafeView, warm: bool) -> Option<usize> {
     }
 }
 
-/// The Safe wxHOPR kept from the channels: none once the pool holds all the data funds.
+/// The Safe wxHOPR kept from the channels: none once no refill is needed.
 #[cfg(feature = "pix-curvy")]
 pub(crate) fn reserve_for(view: &SafeView, top_up: HoprBalance) -> HoprBalance {
-    if view.data_funds_outside_pool().is_zero() {
-        HoprBalance::zero()
-    } else {
+    if view.needs_refill() {
         top_up
+    } else {
+        HoprBalance::zero()
     }
 }
 
@@ -323,12 +335,28 @@ mod tests {
     #[test]
     fn the_reclaim_floor_follows_the_data_funds_and_the_nodes_age() {
         let all_in_the_pool = sized(view(4, &[15; 8], 0));
-        assert_eq!(reclaim_floor(&all_in_the_pool, true), None);
-        assert_eq!(reclaim_floor(&all_in_the_pool, false), None);
+        assert_eq!(reclaim_floor(&all_in_the_pool, true, true), None);
+        assert_eq!(reclaim_floor(&all_in_the_pool, true, false), None);
 
         let some_in_channels = sized(view(20, &[19; 8], 0));
-        assert_eq!(reclaim_floor(&some_in_channels, true), Some(1));
-        assert_eq!(reclaim_floor(&some_in_channels, false), Some(usize::MAX));
+        assert_eq!(reclaim_floor(&some_in_channels, true, true), Some(1));
+        assert_eq!(
+            reclaim_floor(&some_in_channels, true, false),
+            Some(usize::MAX)
+        );
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_pool_holding_a_whole_top_up_starts_no_reclaim() {
+        let some_in_channels = sized(view(20, &[19; 8], 0));
+        assert_eq!(reclaim_floor(&some_in_channels, false, true), None);
+        assert_eq!(reclaim_floor(&some_in_channels, false, false), None);
+        assert_eq!(
+            reserve_for(&some_in_channels, wxhopr(35)),
+            wxhopr(35),
+            "the reserve does not wait for the pool"
+        );
     }
 
     #[cfg(feature = "pix-curvy")]
@@ -347,6 +375,32 @@ mod tests {
             wxhopr(35),
             "a Safe holding more than the top-up"
         );
+    }
+
+    #[cfg(feature = "pix-curvy")]
+    #[test]
+    fn a_pool_below_its_floor_is_refilled_while_any_data_funds_are_left() {
+        let one = HoprBalance::from(1u64);
+        let floor = wxhopr(12);
+        // 155 buy no data; the channels hold 120 and the Safe the rest.
+        let with_outside = |outside: HoprBalance| SafeView {
+            safe: outside - wxhopr(120),
+            refill_floor: floor,
+            ..sized(view(0, &[15; 8], 0))
+        };
+        // With the pool one wei below the floor, one wei of data funds is left.
+        let last_data = with_outside(wxhopr(155) - floor + one + one);
+        assert!(last_data.data_funds_outside_pool().is_zero());
+        assert_eq!(reserve_for(&last_data, wxhopr(35)), wxhopr(35));
+        assert_eq!(reclaim_floor(&last_data, true, true), Some(1));
+        assert_eq!(
+            next_mode(LifecycleMode::Normal, wxhopr(35), &last_data, Some(1)),
+            LifecycleMode::Reclaim { keep: 7 }
+        );
+
+        let no_data = with_outside(wxhopr(155) - floor);
+        assert_eq!(reserve_for(&no_data, wxhopr(35)), HoprBalance::zero());
+        assert_eq!(reclaim_floor(&no_data, true, true), None);
     }
 
     #[cfg(feature = "pix-curvy")]
@@ -499,7 +553,7 @@ mod tests {
         let outside: HoprBalance = after.safe + after.open.iter().copied().sum::<HoprBalance>();
         assert!(outside >= wxhopr(8 * 15));
         assert_eq!(reserve_for(&after, wxhopr(35)), HoprBalance::zero());
-        assert_eq!(reclaim_floor(&after, true), None);
+        assert_eq!(reclaim_floor(&after, true, true), None);
     }
 
     #[cfg(feature = "pix-curvy")]
